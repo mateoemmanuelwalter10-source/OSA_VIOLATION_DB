@@ -1,6 +1,7 @@
 import csv
 import hashlib
 import hmac
+import io
 import json
 import os
 import secrets
@@ -11,10 +12,12 @@ import uuid
 import zipfile
 from datetime import date, datetime
 from pathlib import Path
-from typing import Iterable
+from typing import Iterable, TypedDict
 
 from openpyxl import Workbook, load_workbook
 from openpyxl.utils.exceptions import InvalidFileException
+
+import data_protection
 
 
 FIELDS = (
@@ -60,7 +63,7 @@ LEGACY_STUDENT_FIELDS = (
     "notes",
 )
 LEGACY_STUDENT_FIELDS_WITH_RFID = LEGACY_STUDENT_FIELDS + ("rfid_id",)
-VIOLATION_FIELDS = (
+VIOLATION_FIELDS_V8 = (
     "record_id",
     "student_key",
     "course_key",
@@ -88,9 +91,19 @@ VIOLATION_FIELDS = (
     "subject_teacher",
     "noted_by",
 )
+PUNISHMENT_TRACKING_FIELDS = (
+    "punishment_status",
+    "punishment_assigned_date",
+    "punishment_expected_completion_date",
+    "punishment_completion_reported_date",
+)
+VIOLATION_FIELDS = tuple(
+    field for field in VIOLATION_FIELDS_V8
+    if field not in PUNISHMENT_TRACKING_FIELDS
+)
 STUDENT_FIELDS_V4 = STUDENT_FIELDS[:-1]
 STUDENT_FIELDS_V5 = STUDENT_FIELDS
-VIOLATION_FIELDS_V4 = VIOLATION_FIELDS[:-2]
+VIOLATION_FIELDS_V4 = VIOLATION_FIELDS_V8[:-2]
 VIOLATION_FIELDS_V3 = VIOLATION_FIELDS_V4[:18] + VIOLATION_FIELDS_V4[21:]
 CLEARANCE_FIELDS = (
     "event_id",
@@ -154,13 +167,6 @@ LEGACY_CLEARANCE_FIELDS = (
     "school_year",
     "notes",
 )
-ATTACHMENT_FIELDS = (
-    "attachment_id",
-    "record_id",
-    "original_name",
-    "stored_name",
-    "added_at",
-)
 ACCOUNT_FIELDS = (
     "user_id",
     "full_name",
@@ -193,7 +199,6 @@ STORE_FILES = {
     "violations": ("violations.csv", VIOLATION_FIELDS),
     "clearance": ("clearance_history.csv", CLEARANCE_FIELDS),
     "clearance_reviews": ("clearance_reviews.csv", CLEARANCE_REVIEW_FIELDS),
-    "attachments": ("attachments.csv", ATTACHMENT_FIELDS),
     "audit": ("edit_history.csv", AUDIT_FIELDS),
     "accounts": ("accounts.csv", ACCOUNT_FIELDS),
 }
@@ -210,10 +215,15 @@ IMPORT_FIELDS = {
     ),
 }
 
-PUNISHMENT_STATUSES = ("Active", "Finished", "Unreported")
-STORE_SCHEMA_VERSION = "7"
+STORE_SCHEMA_VERSION = "9"
 PASSWORD_HASH_ITERATIONS = 600_000
-PASSWORD_MIN_LENGTH = 12
+PASSWORD_MIN_LENGTH = 6
+STORE_ENCRYPTION_FILE = ".store_encryption.json"
+LOCAL_STORE_KEY_FILE = ".store_local_key"
+BACKUP_ENCRYPTION_FILE = ".backup_encryption"
+_BACKUP_ENCRYPTION_MARKER = b"OSA-BACKUP-ENC-V1"
+_ENCRYPTED_TABLES = frozenset({"accounts", "audit"})
+_DATA_ENCRYPTION_KEY: bytes | None = None
 
 
 class ImportValidationError(ValueError):
@@ -222,6 +232,12 @@ class ImportValidationError(ValueError):
 
 class DataIntegrityError(ValueError):
     """Raised when a requested change would leave inconsistent local records."""
+
+
+class StoreEncryptionConfig(TypedDict):
+    version: int
+    key_check: str
+    migration_complete: bool
 
 
 def create_database(destination: Path) -> None:
@@ -243,15 +259,193 @@ def database_exists(root: Path) -> bool:
     ).is_file()
 
 
+def store_encryption_enabled(root: Path) -> bool:
+    return (Path(root) / STORE_ENCRYPTION_FILE).is_file()
+
+
+def load_local_store_key(root: Path) -> bool:
+    config = _read_store_encryption_config(root)
+    if config is None:
+        return False
+    local_key_path = Path(root) / LOCAL_STORE_KEY_FILE
+    if not local_key_path.is_file():
+        return False
+    try:
+        key = data_protection.unprotect_key_for_current_windows_user(
+            local_key_path.read_bytes()
+        )
+    except (OSError, ValueError):
+        return False
+    if not hmac.compare_digest(_store_key_check(key), config["key_check"]):
+        return False
+    global _DATA_ENCRYPTION_KEY
+    _DATA_ENCRYPTION_KEY = key
+    if not config["migration_complete"]:
+        _complete_store_encryption_migration(Path(root))
+    return True
+
+
+def unlock_store_encryption(root: Path, master_key: str) -> None:
+    config = _read_store_encryption_config(root)
+    if config is None:
+        raise DataIntegrityError("This database does not have encryption enabled.")
+    key = data_protection.decode_master_key(master_key)
+    if not hmac.compare_digest(_store_key_check(key), config["key_check"]):
+        raise ValueError("That master key does not unlock this database.")
+    _store_local_master_key(Path(root), key)
+    global _DATA_ENCRYPTION_KEY
+    _DATA_ENCRYPTION_KEY = key
+    if not config["migration_complete"]:
+        _complete_store_encryption_migration(Path(root))
+
+
+def enable_store_encryption(root: Path) -> str:
+    root = Path(root)
+    config_path = root / STORE_ENCRYPTION_FILE
+    if config_path.exists():
+        raise DataIntegrityError("Database encryption is already configured.")
+    key = data_protection.new_master_key()
+    config: StoreEncryptionConfig = {
+        "version": 1,
+        "key_check": _store_key_check(key),
+        "migration_complete": False,
+    }
+    try:
+        _store_local_master_key(root, key)
+        _write_store_encryption_config(config_path, config)
+        global _DATA_ENCRYPTION_KEY
+        _DATA_ENCRYPTION_KEY = key
+        _complete_store_encryption_migration(root)
+    except (OSError, ValueError, ImportValidationError, DataIntegrityError) as error:
+        _DATA_ENCRYPTION_KEY = None
+        raise OSError(f"Could not encrypt the local account and student data: {error}") from error
+    return data_protection.encode_master_key(key)
+
+
+def clear_store_encryption_key() -> None:
+    global _DATA_ENCRYPTION_KEY
+    _DATA_ENCRYPTION_KEY = None
+
+
+def get_local_store_master_key(root: Path) -> str:
+    if _DATA_ENCRYPTION_KEY is None and not load_local_store_key(root):
+        raise DataIntegrityError("Unlock the local database before accessing its master key.")
+    return data_protection.encode_master_key(_require_store_encryption_key())
+
+
+def _read_store_encryption_config(root: Path) -> StoreEncryptionConfig | None:
+    config_path = Path(root) / STORE_ENCRYPTION_FILE
+    if not config_path.is_file():
+        return None
+    try:
+        config = json.loads(config_path.read_text(encoding="utf-8"))
+    except (OSError, UnicodeError, json.JSONDecodeError) as error:
+        raise DataIntegrityError("The local encryption settings are unreadable.") from error
+    if (
+        not isinstance(config, dict)
+        or config.get("version") != 1
+        or not isinstance(config.get("key_check"), str)
+        or not isinstance(config.get("migration_complete"), bool)
+    ):
+        raise DataIntegrityError("The local encryption settings are invalid.")
+    return {
+        "version": 1,
+        "key_check": config["key_check"],
+        "migration_complete": config["migration_complete"],
+    }
+
+
+def _store_key_check(key: bytes) -> str:
+    return hmac.new(key, b"OSA local store key check v1", hashlib.sha256).hexdigest()
+
+
+def _store_local_master_key(root: Path, key: bytes) -> None:
+    protected_key = data_protection.protect_key_for_current_windows_user(key)
+    local_key_path = Path(root) / LOCAL_STORE_KEY_FILE
+    _write_bytes_atomic(local_key_path, protected_key)
+    _restrict_local_access(local_key_path)
+
+
+def _write_store_encryption_config(
+    path: Path, config: StoreEncryptionConfig
+) -> None:
+    encoded = json.dumps(config, sort_keys=True).encode("utf-8")
+    _write_bytes_atomic(path, encoded)
+    _restrict_local_access(path)
+
+
+def _complete_store_encryption_migration(root: Path) -> None:
+    config = _read_store_encryption_config(root)
+    if config is None:
+        raise DataIntegrityError("The local encryption settings are missing.")
+    key = _require_store_encryption_key()
+    for collection in ("accounts", "students", "audit"):
+        records = _read_store(root, collection)
+        _commit_tables(root, {collection: records})
+    legacy = root / "student_violations.csv"
+    if legacy.is_file():
+        raw_legacy = legacy.read_bytes()
+        if not data_protection.is_encrypted_blob(raw_legacy):
+            _write_bytes_atomic(
+                legacy,
+                data_protection.encrypt_blob(
+                    key,
+                    raw_legacy,
+                    b"OSA-store:legacy-student-violations:v1",
+                ),
+            )
+    backup_directory = root / "backups"
+    if backup_directory.is_dir():
+        for backup in backup_directory.iterdir():
+            if backup.is_dir():
+                _encrypt_backup_tree(
+                    backup,
+                    resume=(backup / BACKUP_ENCRYPTION_FILE).is_file(),
+                )
+    _write_store_encryption_config(
+        root / STORE_ENCRYPTION_FILE,
+        {**config, "migration_complete": True},
+    )
+
+
 def initialize_store(root: Path) -> None:
     """Create current tables and migrate student-number links to stable UUID keys."""
     root = Path(root)
     root.mkdir(parents=True, exist_ok=True)
     schema_marker = root / ".store_schema_version"
-    if schema_marker.exists() and schema_marker.read_text(encoding="ascii").strip() == STORE_SCHEMA_VERSION:
-        _ensure_store_files(root)
-        _secure_store(root)
-        return
+    if schema_marker.exists():
+        schema_version = schema_marker.read_text(encoding="ascii").strip()
+        if schema_version == "7":
+            _remove_attachment_storage(root)
+            _write_bytes_atomic(
+                schema_marker,
+                b"8\n",
+            )
+            _restrict_local_access(schema_marker)
+            schema_version = "8"
+        if schema_version == "8":
+            _remove_attachment_storage(root)
+            violations = _read_raw_store(root, "violations")
+            _commit_tables(
+                root,
+                {
+                    "violations": [
+                        {field: row.get(field, "") for field in VIOLATION_FIELDS}
+                        for row in violations
+                    ]
+                },
+            )
+            _write_bytes_atomic(
+                schema_marker,
+                f"{STORE_SCHEMA_VERSION}\n".encode("ascii"),
+            )
+            _secure_store(root)
+            return
+        if schema_version == STORE_SCHEMA_VERSION:
+            _remove_attachment_storage(root)
+            _ensure_store_files(root)
+            _secure_store(root)
+            return
 
     old_students = _read_raw_store(root, "students")
     old_courses = _read_raw_store(root, "courses")
@@ -414,14 +608,6 @@ def initialize_store(root: Path) -> None:
                 "additional_information", old.get("description", "")
             ).strip(),
             "course_of_action": old.get("course_of_action", "").strip(),
-            "punishment_status": old.get("punishment_status", "").strip(),
-            "punishment_assigned_date": old.get("punishment_assigned_date", "").strip(),
-            "punishment_expected_completion_date": old.get(
-                "punishment_expected_completion_date", ""
-            ).strip(),
-            "punishment_completion_reported_date": old.get(
-                "punishment_completion_reported_date", ""
-            ).strip(),
             "calendar_missing": old.get("calendar_missing", "").strip(),
             "notes": old.get("notes", "").strip(),
             "legacy_record_id": old.get("legacy_record_id", "").strip(),
@@ -478,10 +664,6 @@ def initialize_store(root: Path) -> None:
                 "violation_class": "",
                 "additional_information": record["violation_description"].strip(),
                 "course_of_action": "",
-                "punishment_status": "",
-                "punishment_assigned_date": "",
-                "punishment_expected_completion_date": "",
-                "punishment_completion_reported_date": "",
                 "calendar_missing": "",
                 "notes": record.get("notes", "").strip(),
                 "legacy_record_id": str(index),
@@ -560,6 +742,7 @@ def initialize_store(root: Path) -> None:
     }
     _commit_tables(root, updates)
     _ensure_store_files(root)
+    _remove_attachment_storage(root)
     schema_marker.write_text(f"{STORE_SCHEMA_VERSION}\n", encoding="ascii")
     _secure_store(root)
 
@@ -1664,18 +1847,6 @@ def _normalize_violation(
             "No configured semester is selected. Select a course calendar period or confirm the calendar is missing."
         )
 
-    if values["punishment_status"] and values["punishment_status"] not in PUNISHMENT_STATUSES:
-        raise ValueError("Choose Active, Finished, or Unreported as the punishment implementation status.")
-    for field, label in (
-        ("punishment_assigned_date", "Assigned date"),
-        ("punishment_expected_completion_date", "Expected completion date"),
-        ("punishment_completion_reported_date", "Completion-reported date"),
-    ):
-        if values[field]:
-            try:
-                date.fromisoformat(values[field])
-            except ValueError as error:
-                raise ValueError(f"{label} must be a valid YYYY-MM-DD date.") from error
     if not existing:
         values["student_surname"] = values["student_surname"] or student.get("surname", "")
         values["student_first_name"] = values["student_first_name"] or student.get("first_name", "")
@@ -1733,10 +1904,6 @@ def delete_violation(root: Path, record_id: str) -> None:
     existing = next((row for row in rows if row["record_id"] == record_id), None)
     if existing is None:
         raise DataIntegrityError("Violation record was not found.")
-    if any(row["record_id"] == record_id for row in _read_store(root, "attachments")):
-        raise DataIntegrityError(
-            "Remove or preserve this record's attachments before deleting the violation."
-        )
     rows.remove(existing)
     _commit_tables(
         root,
@@ -1862,71 +2029,6 @@ def dashboard_counts(root: Path) -> dict[str, int]:
     }
 
 
-def add_attachment(root: Path, record_id: str, source: Path) -> dict[str, str]:
-    _require_store(root)
-    source = Path(source)
-    if not source.is_file():
-        raise FileNotFoundError("The selected attachment was not found.")
-    if not any(row["record_id"] == record_id for row in _read_store(root, "violations")):
-        raise DataIntegrityError("The linked violation record was not found.")
-    allowed_extensions = {
-        ".pdf", ".png", ".jpg", ".jpeg", ".gif", ".webp", ".doc",
-        ".docx", ".odt", ".txt", ".rtf",
-    }
-    if source.suffix.lower() not in allowed_extensions:
-        raise ValueError("Choose a PDF, image, or document file. Videos are not supported.")
-
-    attachment_id = str(uuid.uuid4())
-    stored_name = f"{attachment_id}{source.suffix.lower()}"
-    attachment_folder = Path(root) / "attachments"
-    attachment_folder.mkdir(parents=True, exist_ok=True)
-    destination = attachment_folder / stored_name
-    shutil.copy2(source, destination)
-    _restrict_local_access(destination)
-    item = {
-        "attachment_id": attachment_id,
-        "record_id": record_id,
-        "original_name": source.name,
-        "stored_name": stored_name,
-        "added_at": _now(),
-    }
-    rows = _read_store(root, "attachments")
-    rows.append(item)
-    try:
-        _commit_tables(
-            root,
-            {"attachments": rows},
-            audit=("create", "attachment", attachment_id, None, item),
-        )
-    except OSError:
-        destination.unlink(missing_ok=True)
-        raise
-    return item
-
-
-def list_attachments(root: Path, record_id: str) -> list[dict[str, str]]:
-    _require_store(root)
-    return [
-        row for row in _read_store(root, "attachments") if row["record_id"] == record_id
-    ]
-
-
-def remove_attachment(root: Path, attachment_id: str) -> None:
-    _require_store(root)
-    rows = _read_store(root, "attachments")
-    item = next((row for row in rows if row["attachment_id"] == attachment_id), None)
-    if item is None:
-        raise DataIntegrityError("Attachment was not found.")
-    rows.remove(item)
-    _commit_tables(
-        root,
-        {"attachments": rows},
-        audit=("delete", "attachment", attachment_id, item, None),
-    )
-    stored_path = Path(root) / "attachments" / item["stored_name"]
-    stored_path.unlink(missing_ok=True)
-
-
 def create_backup(root: Path) -> Path:
     _require_store(root)
     root = Path(root)
@@ -1944,11 +2046,12 @@ def create_backup(root: Path) -> Path:
         if legacy.exists():
             shutil.copy2(legacy, target / legacy.name)
             _restrict_local_access(target / legacy.name)
-        attachments = root / "attachments"
-        if attachments.is_dir():
-            shutil.copytree(attachments, target / "attachments")
-            _restrict_local_access(target / "attachments", directory=True)
-    except OSError:
+        config = _read_store_encryption_config(root)
+        if config is not None:
+            if not config["migration_complete"]:
+                raise DataIntegrityError("Database encryption is not fully configured.")
+            _encrypt_backup_tree(target)
+    except (OSError, ValueError):
         shutil.rmtree(target)
         raise
     return target
@@ -1975,31 +2078,15 @@ def restore_backup(root: Path, source: Path) -> Path:
             shutil.copy2(root / "accounts.csv", staging / "accounts.csv")
         safety_backup = create_backup(root)
         try:
-            for filename, _ in STORE_FILES.values():
-                _write_bytes_atomic(root / filename, (staging / filename).read_bytes())
-            _write_bytes_atomic(
-                root / ".store_schema_version",
-                (staging / ".store_schema_version").read_bytes(),
-            )
-            legacy = root / "student_violations.csv"
-            staged_legacy = staging / "student_violations.csv"
-            if staged_legacy.is_file():
-                _write_bytes_atomic(legacy, staged_legacy.read_bytes())
-            else:
-                legacy.unlink(missing_ok=True)
-
-            attachments = root / "attachments"
-            staged_attachments = staging / "attachments"
-            if attachments.exists():
-                shutil.rmtree(attachments)
-            if staged_attachments.is_dir():
-                shutil.copytree(staged_attachments, attachments)
-            _restrict_local_access(attachments, directory=True)
-            _validate_store_snapshot(root)
+            _install_backup_stage(root, staging)
         except (OSError, ImportValidationError, DataIntegrityError, ValueError) as error:
             try:
-                _apply_backup_files(safety_backup, root)
-            except OSError as rollback_error:
+                safety_stage = _prepare_backup_stage(safety_backup, parent=root.parent)
+                try:
+                    _install_backup_stage(root, safety_stage)
+                finally:
+                    shutil.rmtree(safety_stage)
+            except (OSError, ValueError, ImportValidationError) as rollback_error:
                 raise OSError(
                     f"Restore failed ({error}); rollback from {safety_backup} also failed "
                     f"({rollback_error})."
@@ -2017,7 +2104,11 @@ def _prepare_backup_stage(source: Path, *, parent: Path | None = None) -> Path:
     if parent is not None and source == parent:
         raise ImportValidationError("Choose a backup folder, not the database's parent folder.")
     staging = Path(tempfile.mkdtemp(prefix="osa-restore-", dir=parent))
+    _restrict_local_access(staging, directory=True)
     try:
+        encrypted = (source / BACKUP_ENCRYPTION_FILE).is_file()
+        if encrypted and (source / BACKUP_ENCRYPTION_FILE).read_bytes() != _BACKUP_ENCRYPTION_MARKER:
+            raise ImportValidationError("This backup has an unrecognized encryption format.")
         for collection, (filename, _) in STORE_FILES.items():
             path = source / filename
             if not path.is_file():
@@ -2026,18 +2117,29 @@ def _prepare_backup_stage(source: Path, *, parent: Path | None = None) -> Path:
                 raise ImportValidationError(
                     f"This backup is missing {filename}; no data were restored."
                 )
-            shutil.copy2(path, staging / filename)
+            _copy_backup_file(path, staging / filename, filename, encrypted)
 
         marker = source / ".store_schema_version"
         if marker.is_file():
-            shutil.copy2(marker, staging / marker.name)
+            _copy_backup_file(marker, staging / marker.name, marker.name, encrypted)
         legacy = source / "student_violations.csv"
         if legacy.is_file():
-            shutil.copy2(legacy, staging / ".legacy_source")
-        attachments = source / "attachments"
-        if attachments.is_dir():
-            shutil.copytree(attachments, staging / "attachments")
-
+            _copy_backup_file(
+                legacy,
+                staging / ".legacy_source",
+                legacy.name,
+                encrypted,
+            )
+            legacy_copy = staging / ".legacy_source"
+            legacy_contents = legacy_copy.read_bytes()
+            if data_protection.is_encrypted_blob(legacy_contents):
+                legacy_copy.write_bytes(
+                    data_protection.decrypt_blob(
+                        _require_store_encryption_key(),
+                        legacy_contents,
+                        b"OSA-store:legacy-student-violations:v1",
+                    )
+                )
         initialize_store(staging)
         legacy_staging = staging / ".legacy_source"
         if legacy_staging.is_file():
@@ -2050,6 +2152,85 @@ def _prepare_backup_stage(source: Path, *, parent: Path | None = None) -> Path:
         raise
 
 
+def _backup_associated_data(relative_path: str) -> bytes:
+    normalized_path = relative_path.replace("\\", "/")
+    return f"OSA-backup:v1:{normalized_path}".encode("utf-8")
+
+
+def _encrypt_backup_tree(root: Path, *, resume: bool = False) -> None:
+    key = _require_store_encryption_key()
+    marker = root / BACKUP_ENCRYPTION_FILE
+    if resume and marker.read_bytes() != _BACKUP_ENCRYPTION_MARKER:
+        raise DataIntegrityError("A local backup has an unrecognized encryption format.")
+    marker.write_bytes(_BACKUP_ENCRYPTION_MARKER)
+    _restrict_local_access(marker)
+    for path in root.rglob("*"):
+        if not path.is_file():
+            continue
+        relative_path = path.relative_to(root).as_posix()
+        if relative_path == BACKUP_ENCRYPTION_FILE:
+            continue
+        contents = path.read_bytes()
+        if resume and data_protection.is_encrypted_blob(contents):
+            try:
+                data_protection.decrypt_blob(
+                    key,
+                    contents,
+                    _backup_associated_data(relative_path),
+                )
+            except ValueError:
+                if not _is_live_store_encrypted_file(relative_path, contents, key):
+                    raise
+            else:
+                continue
+        path.write_bytes(
+            data_protection.encrypt_blob(
+                key,
+                contents,
+                _backup_associated_data(relative_path),
+            )
+        )
+
+
+def _is_live_store_encrypted_file(
+    relative_path: str,
+    contents: bytes,
+    key: bytes,
+) -> bool:
+    for collection in _ENCRYPTED_TABLES:
+        if relative_path == STORE_FILES[collection][0]:
+            data_protection.decrypt_blob(
+                key,
+                contents,
+                f"OSA-store:{collection}:v1".encode("ascii"),
+            )
+            return True
+    if relative_path == "student_violations.csv":
+        data_protection.decrypt_blob(
+            key,
+            contents,
+            b"OSA-store:legacy-student-violations:v1",
+        )
+        return True
+    return False
+
+
+def _copy_backup_file(
+    source: Path,
+    destination: Path,
+    relative_path: str,
+    encrypted: bool,
+) -> None:
+    contents = source.read_bytes()
+    if encrypted:
+        contents = data_protection.decrypt_blob(
+            _require_store_encryption_key(),
+            contents,
+            _backup_associated_data(relative_path),
+        )
+    destination.write_bytes(contents)
+
+
 def _backup_summary(root: Path) -> dict[str, int]:
     return {
         "students": len(_read_store(root, "students")),
@@ -2058,7 +2239,6 @@ def _backup_summary(root: Path) -> dict[str, int]:
         "violations": len(_read_store(root, "violations")),
         "clearance_history": len(_read_store(root, "clearance")),
         "clearance_reviews": len(_read_store(root, "clearance_reviews")),
-        "attachments": len(_read_store(root, "attachments")),
         "edit_history": len(_read_store(root, "audit")),
     }
 
@@ -2079,7 +2259,6 @@ def _validate_store_snapshot(root: Path) -> None:
     periods_by_key = {row["period_key"]: row for row in periods}
 
     violations = _read_store(root, "violations")
-    violation_ids = {row["record_id"] for row in violations}
     for row in violations:
         if row["student_key"] not in student_keys:
             raise DataIntegrityError(
@@ -2097,23 +2276,6 @@ def _validate_store_snapshot(root: Path) -> None:
             raise DataIntegrityError(
                 f"Violation {row['record_id']} references an invalid calendar period."
             )
-        if row["punishment_status"] and row["punishment_status"] not in PUNISHMENT_STATUSES:
-            raise DataIntegrityError(
-                f"Violation {row['record_id']} has an invalid punishment status."
-            )
-        for field in (
-            "punishment_assigned_date",
-            "punishment_expected_completion_date",
-            "punishment_completion_reported_date",
-        ):
-            if row[field]:
-                try:
-                    date.fromisoformat(row[field])
-                except ValueError as error:
-                    raise DataIntegrityError(
-                        f"Violation {row['record_id']} has an invalid {field}."
-                    ) from error
-
     for row in _read_store(root, "clearance"):
         if row["student_key"] not in student_keys:
             raise DataIntegrityError(
@@ -2131,38 +2293,38 @@ def _validate_store_snapshot(root: Path) -> None:
                 f"Clearance review {row['review_id']} has an invalid date/time."
             ) from error
 
-    for row in _read_store(root, "attachments"):
-        stored_name = row["stored_name"]
-        if (
-            row["record_id"] not in violation_ids
-            or not stored_name
-            or Path(stored_name).name != stored_name
-            or not (Path(root) / "attachments" / stored_name).is_file()
-        ):
-            raise DataIntegrityError(
-                f"Attachment {row['attachment_id']} has no safe, existing file or violation."
-            )
-
-
-def _apply_backup_files(backup: Path, root: Path) -> None:
-    for filename, _ in STORE_FILES.values():
-        _write_bytes_atomic(root / filename, (backup / filename).read_bytes())
+def _install_backup_stage(root: Path, staging: Path) -> None:
+    _remove_attachment_storage(root)
+    config = _read_store_encryption_config(root)
+    if config is not None:
+        _require_store_encryption_key()
+        updates = {
+            collection: _read_store(staging, collection)
+            for collection in STORE_FILES
+        }
+        _commit_tables(root, updates)
+    else:
+        for filename, _ in STORE_FILES.values():
+            _write_bytes_atomic(root / filename, (staging / filename).read_bytes())
     _write_bytes_atomic(
         root / ".store_schema_version",
-        (backup / ".store_schema_version").read_bytes(),
+        (staging / ".store_schema_version").read_bytes(),
     )
     legacy = root / "student_violations.csv"
-    backup_legacy = backup / "student_violations.csv"
-    if backup_legacy.is_file():
-        _write_bytes_atomic(legacy, backup_legacy.read_bytes())
+    staged_legacy = staging / "student_violations.csv"
+    if staged_legacy.is_file():
+        legacy_contents = staged_legacy.read_bytes()
+        if config is not None:
+            legacy_contents = data_protection.encrypt_blob(
+                _require_store_encryption_key(),
+                legacy_contents,
+                b"OSA-store:legacy-student-violations:v1",
+            )
+        _write_bytes_atomic(legacy, legacy_contents)
     else:
         legacy.unlink(missing_ok=True)
-    attachments = root / "attachments"
-    if attachments.exists():
-        shutil.rmtree(attachments)
-    backup_attachments = backup / "attachments"
-    if backup_attachments.is_dir():
-        shutil.copytree(backup_attachments, attachments)
+    _secure_store(root)
+    _validate_store_snapshot(root)
 
 
 def import_collection(
@@ -2404,20 +2566,6 @@ def import_collection(
                 raise ImportValidationError(
                     "Violation rows without a calendar period must set calendar_missing to 1."
                 )
-            if row["punishment_status"] and row["punishment_status"] not in PUNISHMENT_STATUSES:
-                raise ImportValidationError("Punishment status must be Active, Finished, or Unreported.")
-            for field in (
-                "punishment_assigned_date",
-                "punishment_expected_completion_date",
-                "punishment_completion_reported_date",
-            ):
-                if row[field]:
-                    try:
-                        date.fromisoformat(row[field])
-                    except ValueError as error:
-                        raise ImportValidationError(
-                            f"Violation {field} values must use YYYY-MM-DD format."
-                        ) from error
         records.extend(
             {
                 **row,
@@ -2639,7 +2787,7 @@ def export_collection(
     root: Path, collection: str, destination: Path, *, excel: bool = False
 ) -> int:
     _require_store(root)
-    if collection not in STORE_FILES or collection == "attachments":
+    if collection not in STORE_FILES:
         raise ValueError("Choose Students, Violations, Clearance history, or Edit history.")
     rows = _read_store(root, collection)
     fields = STORE_FILES[collection][1]
@@ -2667,30 +2815,45 @@ def _require_store(root: Path) -> None:
 
 
 def _ensure_store_files(root: Path) -> None:
-    for filename, fields in STORE_FILES.values():
+    for collection, (filename, _) in STORE_FILES.items():
         path = root / filename
         if not path.exists():
-            _write_csv_atomic(path, fields, [])
+            _commit_tables(root, {collection: []})
+
+
+def _remove_attachment_storage(root: Path) -> None:
+    attachment_table = root / "attachments.csv"
+    if attachment_table.is_file() or attachment_table.is_symlink():
+        attachment_table.unlink()
+    elif attachment_table.exists():
+        raise OSError(f"Cannot remove attachment storage: {attachment_table} is not a file.")
+
+    attachment_folder = root / "attachments"
+    if attachment_folder.is_symlink() or attachment_folder.is_file():
+        attachment_folder.unlink()
+    elif attachment_folder.is_dir():
+        shutil.rmtree(attachment_folder)
 
 
 def _secure_store(root: Path) -> None:
     root = Path(root)
     for filename, _ in STORE_FILES.values():
         _restrict_local_access(root / filename)
+    for filename in (STORE_ENCRYPTION_FILE, LOCAL_STORE_KEY_FILE):
+        path = root / filename
+        if path.is_file():
+            _restrict_local_access(path)
     marker = root / ".store_schema_version"
     if marker.is_file():
         _restrict_local_access(marker)
     legacy = root / "student_violations.csv"
     if legacy.is_file():
         _restrict_local_access(legacy)
-    attachments = root / "attachments"
-    attachments.mkdir(exist_ok=True)
-    _restrict_local_access(attachments, directory=True)
     backup_directory = root / "backups"
     if backup_directory.exists():
         _restrict_local_access(backup_directory, directory=True)
     if os.name != "nt":
-        for folder in (attachments, backup_directory):
+        for folder in (backup_directory,):
             if not folder.is_dir():
                 continue
             for child in folder.rglob("*"):
@@ -2760,17 +2923,18 @@ def _read_store(root: Path, collection: str) -> list[dict[str, str]]:
     if not path.exists():
         return []
     try:
-        with path.open("r", encoding="utf-8-sig", newline="") as source:
-            reader = csv.DictReader(source)
-            actual_fields = reader.fieldnames or []
-            if actual_fields != list(fields):
-                raise ImportValidationError(
-                    f"{path.name} has an unexpected schema. Restore a backup or export its data first."
-                )
-            return [
-                {field: (row.get(field) or "") for field in fields}
-                for row in reader
-            ]
+        payload = _read_store_payload(path, collection)
+        reader = csv.DictReader(io.StringIO(payload.decode("utf-8-sig"), newline=""))
+        actual_fields = reader.fieldnames or []
+        if actual_fields != list(fields):
+            raise ImportValidationError(
+                f"{path.name} has an unexpected schema. Restore a backup or export its data first."
+            )
+        records = [
+            {field: (row.get(field) or "") for field in fields}
+            for row in reader
+        ]
+        return _decrypt_student_ids(root, records, collection)
     except (OSError, UnicodeError, csv.Error) as error:
         raise ImportValidationError(f"Could not read {path.name}: {error}") from error
 
@@ -2795,6 +2959,7 @@ def _read_raw_store(root: Path, collection: str) -> list[dict[str, str]]:
         ),
         "violations": (
             list(current_fields),
+            list(VIOLATION_FIELDS_V8),
             list(VIOLATION_FIELDS_V4),
             list(VIOLATION_FIELDS_V3),
             list(LEGACY_VIOLATION_FIELDS_V2),
@@ -2809,19 +2974,78 @@ def _read_raw_store(root: Path, collection: str) -> list[dict[str, str]]:
         "accounts": (list(current_fields), list(ACCOUNT_FIELDS_V6)),
     }.get(collection, (list(current_fields),))
     try:
-        with path.open("r", encoding="utf-8-sig", newline="") as source:
-            reader = csv.DictReader(source)
-            actual_fields = reader.fieldnames or []
-            if actual_fields not in allowed_fields:
-                raise ImportValidationError(
-                    f"{path.name} has an unrecognized schema. Restore a backup or export its data first."
-                )
-            return [
-                {field: (row.get(field) or "") for field in actual_fields}
-                for row in reader
-            ]
+        payload = _read_store_payload(path, collection)
+        reader = csv.DictReader(io.StringIO(payload.decode("utf-8-sig"), newline=""))
+        actual_fields = reader.fieldnames or []
+        if actual_fields not in allowed_fields:
+            raise ImportValidationError(
+                f"{path.name} has an unrecognized schema. Restore a backup or export its data first."
+            )
+        records = [
+            {field: (row.get(field) or "") for field in actual_fields}
+            for row in reader
+        ]
+        return _decrypt_student_ids(root, records, collection)
     except (OSError, UnicodeError, csv.Error) as error:
         raise ImportValidationError(f"Could not read {path.name}: {error}") from error
+
+
+def _read_store_payload(path: Path, collection: str) -> bytes:
+    payload = path.read_bytes()
+    config = _read_store_encryption_config(path.parent)
+    if collection in _ENCRYPTED_TABLES:
+        if data_protection.is_encrypted_blob(payload):
+            payload = data_protection.decrypt_blob(
+                _require_store_encryption_key(),
+                payload,
+                f"OSA-store:{collection}:v1".encode("ascii"),
+            )
+        elif config is not None and config["migration_complete"]:
+            raise DataIntegrityError(
+                f"{path.name} is not encrypted as required by the local store settings."
+            )
+    return payload
+
+
+def _decrypt_student_ids(
+    root: Path,
+    records: list[dict[str, str]],
+    collection: str,
+) -> list[dict[str, str]]:
+    if collection != "students":
+        return records
+    config = _read_store_encryption_config(root)
+    for record in records:
+        student_id = record.get("student_id", "")
+        if data_protection.is_encrypted_text_field(student_id):
+            record["student_id"] = data_protection.decrypt_text_field(
+                _require_store_encryption_key(),
+                student_id,
+                _student_id_associated_data(record),
+            )
+        elif (
+            student_id
+            and config is not None
+            and config["migration_complete"]
+        ):
+            raise DataIntegrityError(
+                "A student number is not encrypted as required by the local store settings."
+            )
+    return records
+
+
+def _require_store_encryption_key() -> bytes:
+    if _DATA_ENCRYPTION_KEY is None:
+        raise DataIntegrityError(
+            "The local database is encrypted. Unlock it with its master key first."
+        )
+    return _DATA_ENCRYPTION_KEY
+
+
+def _student_id_associated_data(record: dict[str, str]) -> bytes:
+    return f"OSA-store:students:student_id:v1:{record.get('student_key', '')}".encode(
+        "utf-8"
+    )
 
 
 def _commit_tables(
@@ -2853,7 +3077,12 @@ def _commit_tables(
             if collection not in STORE_FILES:
                 raise ValueError(f"Unknown data collection: {collection}")
             destination = root / STORE_FILES[collection][0]
-            staged[destination] = _stage_csv(destination, STORE_FILES[collection][1], records)
+            staged[destination] = _stage_store_table(
+                destination,
+                STORE_FILES[collection][1],
+                records,
+                collection,
+            )
         originals = {
             destination: destination.read_bytes() if destination.exists() else None
             for destination in staged
@@ -2875,6 +3104,45 @@ def _commit_tables(
     except OSError:
         for temporary_path in staged.values():
             temporary_path.unlink(missing_ok=True)
+        raise
+
+
+def _stage_store_table(
+    destination: Path,
+    fields: Iterable[str],
+    records: list[dict[str, str]],
+    collection: str,
+) -> Path:
+    config = _read_store_encryption_config(destination.parent)
+    if config is None:
+        return _stage_csv(destination, fields, records)
+
+    key = _require_store_encryption_key()
+    records_to_write = records
+    if collection == "students":
+        records_to_write = []
+        for record in records:
+            protected = dict(record)
+            protected["student_id"] = data_protection.encrypt_text_field(
+                key,
+                protected.get("student_id", ""),
+                _student_id_associated_data(protected),
+            )
+            records_to_write.append(protected)
+
+    temporary_path = _stage_csv(destination, fields, records_to_write)
+    if collection not in _ENCRYPTED_TABLES:
+        return temporary_path
+    try:
+        encrypted = data_protection.encrypt_blob(
+            key,
+            temporary_path.read_bytes(),
+            f"OSA-store:{collection}:v1".encode("ascii"),
+        )
+        temporary_path.write_bytes(encrypted)
+        return temporary_path
+    except (OSError, ValueError):
+        temporary_path.unlink(missing_ok=True)
         raise
 
 

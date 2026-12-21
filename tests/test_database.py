@@ -3,6 +3,7 @@ import json
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 from openpyxl import Workbook
 
@@ -516,7 +517,7 @@ class DatabaseTests(unittest.TestCase):
         self.assertEqual(violation["semester"], "First semester")
         self.assertEqual(violation["additional_information"], "Historical description")
 
-    def test_v3_store_migration_adds_optional_punishment_dates_and_review_table(self) -> None:
+    def test_v3_store_migration_drops_obsolete_tracking_fields_and_adds_review_table(self) -> None:
         self.initialize_store()
         self.add_student()
         record_id = self.create_violation(
@@ -533,7 +534,10 @@ class DatabaseTests(unittest.TestCase):
             writer = csv.DictWriter(output, fieldnames=database.VIOLATION_FIELDS_V3)
             writer.writeheader()
             writer.writerow(
-                {field: record[field] for field in database.VIOLATION_FIELDS_V3}
+                {
+                    field: record.get(field, "")
+                    for field in database.VIOLATION_FIELDS_V3
+                }
             )
         (self.folder / "clearance_reviews.csv").unlink()
         (self.folder / ".store_schema_version").write_text("3\n", encoding="ascii")
@@ -542,39 +546,37 @@ class DatabaseTests(unittest.TestCase):
 
         migrated = database.list_violations(self.folder, self.student_key())[0]
         self.assertEqual(migrated["record_id"], record_id)
-        self.assertEqual(migrated["punishment_assigned_date"], "")
-        self.assertEqual(migrated["punishment_expected_completion_date"], "")
+        self.assertNotIn("punishment_status", migrated)
+        self.assertNotIn("punishment_assigned_date", migrated)
         self.assertTrue((self.folder / "clearance_reviews.csv").is_file())
         self.assertEqual(
             (self.folder / ".store_schema_version").read_text(encoding="ascii").strip(),
-            "7",
+            database.STORE_SCHEMA_VERSION,
         )
 
     def test_account_passwords_are_salted_hashed_and_admin_managed(self) -> None:
         self.initialize_store()
-        with self.assertRaisesRegex(ValueError, "at least 12"):
-            database.create_account(self.folder, "Admin User", "admin", "short", role="admin")
+        with self.assertRaisesRegex(ValueError, "at least 6"):
+            database.create_account(self.folder, "Admin User", "admin", "12345", role="admin")
 
         admin_id, recovery_key = database.create_initial_admin(
             self.folder,
             "Admin User",
             "admin",
-            "correct-horse-battery-1",
+            "Adm123",
         )
         account_rows = database._read_store(self.folder, "accounts")
         self.assertEqual(account_rows[0]["role"], "admin")
         self.assertTrue(account_rows[0]["recovery_hash"])
         self.assertNotEqual(account_rows[0]["recovery_hash"], recovery_key)
-        self.assertNotEqual(
-            account_rows[0]["password_hash"], "correct-horse-battery-1"
-        )
+        self.assertNotEqual(account_rows[0]["password_hash"], "Adm123")
         self.assertEqual(len(account_rows[0]["password_salt"]), 32)
         self.assertEqual(account_rows[0]["iterations"], str(database.PASSWORD_HASH_ITERATIONS))
         self.assertIsNone(
             database.authenticate(self.folder, "admin", "wrong-password-123")
         )
         signed_in = database.authenticate(
-            self.folder, "ADMIN", "correct-horse-battery-1"
+            self.folder, "ADMIN", "Adm123"
         )
         self.assertEqual(signed_in["user_id"], admin_id)
         self.assertNotIn("password_hash", signed_in)
@@ -591,9 +593,11 @@ class DatabaseTests(unittest.TestCase):
             self.folder,
             "Staff User",
             "staff",
-            "another-password-123",
+            "sixsix",
             actor_user_id=admin_id,
         )
+        initial_staff_login = database.authenticate(self.folder, "staff", "sixsix")
+        self.assertEqual(initial_staff_login["user_id"], staff_id)
         self.assertEqual(database.list_accounts(self.folder)[1]["role"], "staff")
         database.set_account_role(
             self.folder, staff_id, "admin", actor_user_id=admin_id
@@ -752,7 +756,7 @@ class DatabaseTests(unittest.TestCase):
 
         self.assertEqual(
             (self.folder / ".store_schema_version").read_text(encoding="ascii").strip(),
-            "7",
+            database.STORE_SCHEMA_VERSION,
         )
         migrated = database.list_accounts(self.folder)
         self.assertEqual(
@@ -902,7 +906,7 @@ class DatabaseTests(unittest.TestCase):
         self.assertEqual(database.get_course_year_levels(migrated), [])
         self.assertEqual(
             (self.folder / ".store_schema_version").read_text(encoding="ascii").strip(),
-            "7",
+            database.STORE_SCHEMA_VERSION,
         )
 
     def test_v4_store_migration_preserves_links_and_adds_blank_new_fields(self) -> None:
@@ -933,7 +937,10 @@ class DatabaseTests(unittest.TestCase):
             writer = csv.DictWriter(output, fieldnames=database.VIOLATION_FIELDS_V4)
             writer.writeheader()
             writer.writerows(
-                {field: row[field] for field in database.VIOLATION_FIELDS_V4}
+                {
+                    field: row.get(field, "")
+                    for field in database.VIOLATION_FIELDS_V4
+                }
                 for row in violations
             )
         (self.folder / ".store_schema_version").write_text("4\n", encoding="ascii")
@@ -1112,35 +1119,83 @@ class DatabaseTests(unittest.TestCase):
         ]
         self.assertEqual(len(audit), 1)
 
-    def test_attachment_copy_backup_and_delete_guard(self) -> None:
+    def test_schema_v7_migration_removes_attachment_storage_and_preserves_other_tables(self) -> None:
+        self.initialize_store()
+        attachment_table = self.folder / "attachments.csv"
+        attachment_table.write_text("legacy attachment table", encoding="utf-8")
+        attachment_folder = self.folder / "attachments"
+        attachment_folder.mkdir()
+        (attachment_folder / "legacy.pdf").write_bytes(b"legacy file")
+        protected_files = {
+            filename: (self.folder / filename).read_bytes()
+            for filename, _ in database.STORE_FILES.values()
+            if filename != "violations.csv"
+        }
+        unrelated_files = {
+            path.name: path.read_bytes()
+            for path in self.folder.glob("*.csv")
+            if path.name not in {"attachments.csv", "violations.csv"}
+        }
+        (self.folder / ".store_schema_version").write_text("7\n", encoding="ascii")
+
+        database.initialize_store(self.folder)
+
+        self.assertFalse(attachment_table.exists())
+        self.assertFalse(attachment_folder.exists())
+        self.assertEqual(
+            (self.folder / ".store_schema_version").read_text(encoding="ascii"),
+            f'{database.STORE_SCHEMA_VERSION}\n',
+        )
+        for filename, expected in protected_files.items():
+            self.assertEqual((self.folder / filename).read_bytes(), expected)
+        for filename, expected in unrelated_files.items():
+            self.assertEqual((self.folder / filename).read_bytes(), expected)
+
+    def test_schema_v8_migration_drops_tracking_fields_and_preserves_violation_data(self) -> None:
         self.initialize_store()
         self.add_student()
-        student_key = self.student_key()
         record_id = self.create_violation(
             {
-                "student_key": student_key,
-                "date": "2026-02-01",
-                "violation_name": "Manual record",
-            },
+                "student_key": self.student_key(),
+                "date": "2026-01-02",
+                "violation_type": "Historical record",
+                "violation_class": "Minor",
+                "course_of_action": "Staff-entered sanction",
+            }
         )
-        source = self.folder / "evidence.pdf"
-        source.write_bytes(b"sample document")
-        attachment = database.add_attachment(self.folder, record_id, source)
-        stored = self.folder / "attachments" / attachment["stored_name"]
-        self.assertEqual(stored.read_bytes(), b"sample document")
-        with self.assertRaisesRegex(database.DataIntegrityError, "attachments"):
-            database.delete_violation(self.folder, record_id)
-
-        backup = database.create_backup(self.folder)
-        self.assertTrue((backup / "violations.csv").is_file())
-        self.assertEqual(
-            (backup / "attachments" / attachment["stored_name"]).read_bytes(),
-            b"sample document",
+        current_path = self.folder / "violations.csv"
+        with current_path.open(encoding="utf-8-sig", newline="") as source:
+            record = next(csv.DictReader(source))
+        record.update(
+            {
+                "punishment_status": "Finished",
+                "punishment_assigned_date": "2026-01-03",
+                "punishment_expected_completion_date": "2026-01-10",
+                "punishment_completion_reported_date": "2026-01-09",
+            }
         )
-        database.remove_attachment(self.folder, attachment["attachment_id"])
-        self.assertFalse(stored.exists())
+        with current_path.open("w", encoding="utf-8-sig", newline="") as output:
+            writer = csv.DictWriter(output, fieldnames=database.VIOLATION_FIELDS_V8)
+            writer.writeheader()
+            writer.writerow(
+                {field: record.get(field, "") for field in database.VIOLATION_FIELDS_V8}
+            )
+        (self.folder / ".store_schema_version").write_text("8\n", encoding="ascii")
 
-    def test_backup_restore_round_trip_preserves_related_records_and_attachments(self) -> None:
+        database.initialize_store(self.folder)
+
+        migrated = database.list_violations(self.folder, self.student_key())[0]
+        self.assertEqual(migrated["record_id"], record_id)
+        self.assertEqual(migrated["course_of_action"], "Staff-entered sanction")
+        for field in database.PUNISHMENT_TRACKING_FIELDS:
+            self.assertNotIn(field, migrated)
+        with current_path.open(encoding="utf-8-sig", newline="") as source:
+            self.assertEqual(
+                next(csv.reader(source)),
+                list(database.VIOLATION_FIELDS),
+            )
+
+    def test_backup_restore_round_trip_preserves_related_records(self) -> None:
         self.initialize_store()
         self.add_student()
         student = database.get_student(self.folder, "1001")
@@ -1168,7 +1223,7 @@ class DatabaseTests(unittest.TestCase):
                 "date": "2025-09-10",
                 "violation_type": "Manual record",
                 "violation_class": "B",
-                "punishment_assigned_date": "2025-09-11",
+                "course_of_action": "Staff-entered sanction",
             }
         )
         database.add_clearance_history(
@@ -1189,10 +1244,6 @@ class DatabaseTests(unittest.TestCase):
                 "review_note": "Manual review record",
             },
         )
-        source = self.folder / "evidence.pdf"
-        source.write_bytes(b"restore round-trip evidence")
-        attachment = database.add_attachment(self.folder, record_id, source)
-
         backup = database.create_backup(self.folder)
         summary = database.preview_backup(backup)
         saved_tables = {
@@ -1200,19 +1251,16 @@ class DatabaseTests(unittest.TestCase):
             for filename, _ in database.STORE_FILES.values()
         }
         saved_schema = (backup / ".store_schema_version").read_bytes()
-        saved_attachment = (
-            backup / "attachments" / attachment["stored_name"]
-        ).read_bytes()
+        self.assertFalse((backup / "attachments").exists())
+        self.assertNotIn("attachments", summary)
         database.update_student(
             self.folder,
             student_key,
             {**student, "full_name": "Changed after backup"},
         )
         database.update_violation(
-            self.folder, record_id, {"punishment_status": "Finished"}
+            self.folder, record_id, {"course_of_action": "Changed after backup"}
         )
-        database.remove_attachment(self.folder, attachment["attachment_id"])
-
         safety_backup = database.restore_backup(self.folder, backup)
 
         self.assertTrue((safety_backup / "students.csv").is_file())
@@ -1221,7 +1269,6 @@ class DatabaseTests(unittest.TestCase):
         self.assertEqual(summary["violations"], 1)
         self.assertEqual(summary["clearance_history"], 1)
         self.assertEqual(summary["clearance_reviews"], 1)
-        self.assertEqual(summary["attachments"], 1)
         self.assertGreater(summary["edit_history"], 0)
         for filename, expected in saved_tables.items():
             self.assertEqual((self.folder / filename).read_bytes(), expected)
@@ -1229,16 +1276,11 @@ class DatabaseTests(unittest.TestCase):
             (self.folder / ".store_schema_version").read_bytes(),
             saved_schema,
         )
-        self.assertEqual(
-            (
-                self.folder / "attachments" / attachment["stored_name"]
-            ).read_bytes(),
-            saved_attachment,
-        )
         restored_student = database.get_student_by_key(self.folder, student_key)
         restored_violation = database.list_violations(self.folder, student_key)[0]
         self.assertEqual(restored_student["full_name"], "Ada")
-        self.assertEqual(restored_violation["punishment_status"], "")
+        self.assertEqual(restored_violation["course_of_action"], "Staff-entered sanction")
+        self.assertNotIn("punishment_status", restored_violation)
 
     def test_backup_preview_rejects_incomplete_folder_without_touching_live_store(self) -> None:
         self.initialize_store()
@@ -1252,21 +1294,144 @@ class DatabaseTests(unittest.TestCase):
 
         self.assertEqual((self.folder / "students.csv").read_bytes(), students_before)
 
-    def test_video_attachments_are_rejected(self) -> None:
+    def test_store_encryption_protects_account_and_student_data(self) -> None:
         self.initialize_store()
         self.add_student()
-        record_id = self.create_violation(
-            {
-                "student_key": self.student_key(),
-                "date": "2026-02-01",
-                "violation_name": "Manual record",
-            },
+        database.create_initial_admin(
+            self.folder,
+            "Admin User",
+            "admin",
+            "password123",
         )
-        source = self.folder / "clip.mp4"
-        source.write_bytes(b"video")
+        pre_encryption_backup = database.create_backup(self.folder)
 
-        with self.assertRaisesRegex(ValueError, "Videos are not supported"):
-            database.add_attachment(self.folder, record_id, source)
+        with (
+            patch(
+                "database.data_protection.protect_key_for_current_windows_user",
+                side_effect=lambda key: key,
+            ),
+            patch(
+                "database.data_protection.unprotect_key_for_current_windows_user",
+                side_effect=lambda key: key,
+            ),
+        ):
+            master_key = database.enable_store_encryption(self.folder)
+            self.addCleanup(database.clear_store_encryption_key)
+
+            self.assertEqual(
+                (pre_encryption_backup / database.BACKUP_ENCRYPTION_FILE).read_bytes(),
+                database._BACKUP_ENCRYPTION_MARKER,
+            )
+            self.assertTrue(
+                (pre_encryption_backup / "accounts.csv")
+                .read_bytes()
+                .startswith(b"OSAENC1\x00")
+            )
+            self.assertEqual(database.preview_backup(pre_encryption_backup)["students"], 1)
+
+            students_csv = (self.folder / "students.csv").read_text(encoding="utf-8")
+            accounts_file = (self.folder / "accounts.csv").read_bytes()
+            audit_file = (self.folder / "edit_history.csv").read_bytes()
+            legacy_file = (self.folder / "student_violations.csv").read_bytes()
+            self.assertNotIn("1001", students_csv)
+            self.assertTrue(accounts_file.startswith(b"OSAENC1\x00"))
+            self.assertTrue(audit_file.startswith(b"OSAENC1\x00"))
+            self.assertTrue(legacy_file.startswith(b"OSAENC1\x00"))
+            self.assertEqual(database.get_student(self.folder, "1001")["full_name"], "Ada")
+            self.assertIsNotNone(
+                database.authenticate(self.folder, "admin", "password123")
+            )
+
+            database.clear_store_encryption_key()
+            with self.assertRaisesRegex(ValueError, "master key"):
+                database.unlock_store_encryption(
+                    self.folder,
+                    database.data_protection.encode_master_key(
+                        database.data_protection.new_master_key()
+                    ),
+                )
+            database.unlock_store_encryption(self.folder, master_key)
+            self.assertEqual(database.get_student(self.folder, "1001")["full_name"], "Ada")
+
+    def test_interrupted_encryption_migration_can_resume_without_losing_data(self) -> None:
+        self.initialize_store()
+        self.add_student()
+
+        with (
+            patch(
+                "database.data_protection.protect_key_for_current_windows_user",
+                side_effect=lambda key: key,
+            ),
+            patch(
+                "database.data_protection.unprotect_key_for_current_windows_user",
+                side_effect=lambda key: key,
+            ),
+        ):
+            commit_tables = database._commit_tables
+
+            def fail_student_migration(root, updates, **kwargs):
+                if "students" in updates:
+                    raise OSError("simulated write failure")
+                commit_tables(root, updates, **kwargs)
+
+            with patch(
+                "database._commit_tables",
+                side_effect=fail_student_migration,
+            ):
+                with self.assertRaisesRegex(OSError, "Could not encrypt"):
+                    database.enable_store_encryption(self.folder)
+
+            self.addCleanup(database.clear_store_encryption_key)
+            self.assertTrue(database.store_encryption_enabled(self.folder))
+            self.assertEqual(
+                database._read_store_encryption_config(self.folder)[
+                    "migration_complete"
+                ],
+                False,
+            )
+            self.assertTrue(database.load_local_store_key(self.folder))
+            self.assertEqual(database.get_student(self.folder, "1001")["full_name"], "Ada")
+            self.assertTrue(
+                database._read_store_encryption_config(self.folder)[
+                    "migration_complete"
+                ]
+            )
+
+    def test_encrypted_backup_protects_contents_and_restores(self) -> None:
+        self.initialize_store()
+        self.add_student()
+        student = database.get_student(self.folder, "1001")
+        assert student is not None
+
+        with patch(
+            "database.data_protection.protect_key_for_current_windows_user",
+            side_effect=lambda key: key,
+        ):
+            database.enable_store_encryption(self.folder)
+            self.addCleanup(database.clear_store_encryption_key)
+            backup = database.create_backup(self.folder)
+            self.assertEqual(
+                (backup / database.BACKUP_ENCRYPTION_FILE).read_bytes(),
+                database._BACKUP_ENCRYPTION_MARKER,
+            )
+            self.assertTrue(
+                (backup / "students.csv").read_bytes().startswith(b"OSAENC1\x00")
+            )
+            summary = database.preview_backup(backup)
+            self.assertEqual(summary["students"], 1)
+            self.assertNotIn("attachments", summary)
+            self.assertFalse((backup / "attachments").exists())
+
+            database.update_student(
+                self.folder,
+                student["student_key"],
+                {**student, "full_name": "Changed"},
+            )
+            database.restore_backup(self.folder, backup)
+
+        restored_student = database.get_student(self.folder, "1001")
+        self.assertIsNotNone(restored_student)
+        self.assertEqual(restored_student["full_name"], "Ada")
 
     def test_calendar_suggestion_is_course_specific_and_override_is_saved(self) -> None:
         self.initialize_store()
@@ -1341,7 +1506,7 @@ class DatabaseTests(unittest.TestCase):
         self.assertEqual(persisted["semester"], "Semester B")
         self.assertEqual(persisted["school_year"], "2025-2026")
 
-    def test_historical_snapshots_and_manual_punishment_status_are_audited(self) -> None:
+    def test_historical_snapshots_and_course_of_action_are_audited(self) -> None:
         self.initialize_store()
         self.add_student()
         course_key = self.course_key()
@@ -1374,54 +1539,33 @@ class DatabaseTests(unittest.TestCase):
                 "course_of_action": "Staff-entered action",
             }
         )
-
         database.update_violation(
             self.folder,
             record_id,
-            {
-                "punishment_assigned_date": "2025-09-11",
-                "punishment_expected_completion_date": "2025-10-01",
-                "punishment_completion_reported_date": "",
-            },
+            {"course_of_action": "Staff-updated action"},
         )
-        self.assertEqual(
-            next(
-                record for record in database.list_violations(self.folder)
-                if record["record_id"] == record_id
-            )["punishment_status"],
-            "",
-        )
-        with self.assertRaisesRegex(ValueError, "Expected completion date"):
-            database.update_violation(
-                self.folder,
-                record_id,
-                {"punishment_expected_completion_date": "not-a-date"},
-            )
-        database.update_violation(self.folder, record_id, {"punishment_status": "Active"})
-        database.update_violation(self.folder, record_id, {"punishment_status": "Finished"})
         self.add_student("1001", "Ada Changed")
         persisted = next(
             record for record in database.list_violations(self.folder)
             if record["record_id"] == record_id
         )
 
-        self.assertEqual(persisted["punishment_status"], "Finished")
-        self.assertEqual(persisted["course_of_action"], "Staff-entered action")
+        self.assertEqual(persisted["course_of_action"], "Staff-updated action")
         self.assertEqual(persisted["student_surname"], "Example")
         self.assertEqual(persisted["student_first_name"], "Ada")
         self.assertEqual(persisted["course"], "Sample program")
         self.assertEqual(persisted["section"], "A-1")
-        self.assertEqual(persisted["punishment_assigned_date"], "2025-09-11")
-        self.assertEqual(persisted["punishment_expected_completion_date"], "2025-10-01")
-        self.assertEqual(persisted["punishment_completion_reported_date"], "")
+        self.assertNotIn("punishment_status", persisted)
+        self.assertNotIn("punishment_assigned_date", persisted)
         history = database.list_audit_history(self.folder)
-        status_updates = [
+        violation_audit = [
             record for record in history
             if record["entity"] == "violation" and record["entity_id"] == record_id
         ]
-        self.assertGreaterEqual(len(status_updates), 4)
+        self.assertGreaterEqual(len(violation_audit), 2)
         self.assertTrue(
-            any('"punishment_status": "Finished"' in record["after_json"] for record in status_updates)
+            any('"course_of_action": "Staff-updated action"' in record["after_json"]
+                for record in violation_audit)
         )
 
     def test_calendar_period_linked_to_history_cannot_be_removed_or_changed(self) -> None:

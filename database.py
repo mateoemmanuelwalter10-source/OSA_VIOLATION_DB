@@ -1,8 +1,11 @@
 import csv
 import hashlib
+import hmac
 import json
 import os
+import secrets
 import shutil
+import subprocess
 import tempfile
 import uuid
 import zipfile
@@ -36,6 +39,7 @@ STUDENT_FIELDS = (
     "year_level",
     "notes",
     "rfid_id",
+    "contact_number",
 )
 STUDENT_FIELDS_V2 = (
     "student_key",
@@ -81,8 +85,13 @@ VIOLATION_FIELDS = (
     "calendar_missing",
     "notes",
     "legacy_record_id",
+    "subject_teacher",
+    "noted_by",
 )
-VIOLATION_FIELDS_V3 = VIOLATION_FIELDS[:18] + VIOLATION_FIELDS[21:]
+STUDENT_FIELDS_V4 = STUDENT_FIELDS[:-1]
+STUDENT_FIELDS_V5 = STUDENT_FIELDS
+VIOLATION_FIELDS_V4 = VIOLATION_FIELDS[:-2]
+VIOLATION_FIELDS_V3 = VIOLATION_FIELDS_V4[:18] + VIOLATION_FIELDS_V4[21:]
 CLEARANCE_FIELDS = (
     "event_id",
     "student_key",
@@ -126,7 +135,8 @@ LEGACY_VIOLATION_FIELDS = (
     "notes",
     "legacy_record_id",
 )
-COURSE_FIELDS = ("course_key", "course_name", "archived")
+COURSE_FIELDS = ("course_key", "course_name", "archived", "year_levels")
+COURSE_FIELDS_V5 = COURSE_FIELDS[:-1]
 CALENDAR_PERIOD_FIELDS = (
     "period_key",
     "course_key",
@@ -151,6 +161,21 @@ ATTACHMENT_FIELDS = (
     "stored_name",
     "added_at",
 )
+ACCOUNT_FIELDS = (
+    "user_id",
+    "full_name",
+    "username",
+    "password_salt",
+    "password_hash",
+    "iterations",
+    "role",
+    "created_at",
+    "active",
+    "must_change_password",
+    "recovery_salt",
+    "recovery_hash",
+)
+ACCOUNT_FIELDS_V6 = ACCOUNT_FIELDS[:9]
 AUDIT_FIELDS = (
     "history_id",
     "changed_at",
@@ -170,6 +195,7 @@ STORE_FILES = {
     "clearance_reviews": ("clearance_reviews.csv", CLEARANCE_REVIEW_FIELDS),
     "attachments": ("attachments.csv", ATTACHMENT_FIELDS),
     "audit": ("edit_history.csv", AUDIT_FIELDS),
+    "accounts": ("accounts.csv", ACCOUNT_FIELDS),
 }
 
 IMPORT_FIELDS = {
@@ -185,7 +211,9 @@ IMPORT_FIELDS = {
 }
 
 PUNISHMENT_STATUSES = ("Active", "Finished", "Unreported")
-STORE_SCHEMA_VERSION = "4"
+STORE_SCHEMA_VERSION = "7"
+PASSWORD_HASH_ITERATIONS = 600_000
+PASSWORD_MIN_LENGTH = 12
 
 
 class ImportValidationError(ValueError):
@@ -205,6 +233,7 @@ def create_database(destination: Path) -> None:
     destination.parent.mkdir(parents=True, exist_ok=True)
     with destination.open("x", encoding="utf-8-sig", newline="") as output:
         csv.writer(output).writerow(FIELDS)
+    _restrict_local_access(destination)
 
 
 def database_exists(root: Path) -> bool:
@@ -221,6 +250,7 @@ def initialize_store(root: Path) -> None:
     schema_marker = root / ".store_schema_version"
     if schema_marker.exists() and schema_marker.read_text(encoding="ascii").strip() == STORE_SCHEMA_VERSION:
         _ensure_store_files(root)
+        _secure_store(root)
         return
 
     old_students = _read_raw_store(root, "students")
@@ -229,6 +259,7 @@ def initialize_store(root: Path) -> None:
     old_violations = _read_raw_store(root, "violations")
     old_clearance = _read_raw_store(root, "clearance")
     old_clearance_reviews = _read_raw_store(root, "clearance_reviews")
+    old_accounts = _read_raw_store(root, "accounts")
     legacy_path = root / "student_violations.csv"
     legacy_records = load_records(legacy_path) if legacy_path.is_file() else []
 
@@ -247,6 +278,7 @@ def initialize_store(root: Path) -> None:
             "course_key": course_key,
             "course_name": course_name,
             "archived": old.get("archived", "").strip() or "0",
+            "year_levels": old.get("year_levels", "").strip(),
         }
         courses_by_key[course_key] = course
         courses_by_name[name_key] = course
@@ -260,6 +292,7 @@ def initialize_store(root: Path) -> None:
             "course_key": str(uuid.uuid4()),
             "course_name": course_name,
             "archived": "0",
+            "year_levels": "",
         }
         courses_by_key[course["course_key"]] = course
         courses_by_name[course_name.casefold()] = course
@@ -309,6 +342,7 @@ def initialize_store(root: Path) -> None:
             "year_level": old.get("year_level", "").strip(),
             "notes": old.get("notes", "").strip(),
             "rfid_id": old.get("rfid_id", "").strip(),
+            "contact_number": old.get("contact_number", "").strip(),
         }
         students_by_number[student_number] = student
         migrated_students.append(student)
@@ -391,6 +425,8 @@ def initialize_store(root: Path) -> None:
             "calendar_missing": old.get("calendar_missing", "").strip(),
             "notes": old.get("notes", "").strip(),
             "legacy_record_id": old.get("legacy_record_id", "").strip(),
+            "subject_teacher": old.get("subject_teacher", "").strip(),
+            "noted_by": old.get("noted_by", "").strip(),
         })
 
     for index, record in enumerate(legacy_records, start=1):
@@ -416,6 +452,7 @@ def initialize_store(root: Path) -> None:
                 "year_level": "",
                 "notes": "",
                 "rfid_id": "",
+                "contact_number": "",
             }
             migrated_students.append(student)
             students_by_number[student_number] = student
@@ -448,6 +485,8 @@ def initialize_store(root: Path) -> None:
                 "calendar_missing": "",
                 "notes": record.get("notes", "").strip(),
                 "legacy_record_id": str(index),
+                "subject_teacher": "",
+                "noted_by": "",
             }
         )
 
@@ -509,10 +548,20 @@ def initialize_store(root: Path) -> None:
         "violations": migrated_violations,
         "clearance": migrated_clearance,
         "clearance_reviews": migrated_clearance_reviews,
+        "accounts": [
+            {
+                **{field: old.get(field, "").strip() for field in ACCOUNT_FIELDS_V6},
+                "must_change_password": old.get("must_change_password", "").strip() or "0",
+                "recovery_salt": old.get("recovery_salt", "").strip(),
+                "recovery_hash": old.get("recovery_hash", "").strip(),
+            }
+            for old in old_accounts
+        ],
     }
     _commit_tables(root, updates)
     _ensure_store_files(root)
     schema_marker.write_text(f"{STORE_SCHEMA_VERSION}\n", encoding="ascii")
+    _secure_store(root)
 
 
 def import_database(
@@ -637,10 +686,7 @@ def list_students(root: Path, query: str = "") -> list[dict[str, str]]:
         students = [
             student
             for student in students
-            if query in student["student_id"].casefold()
-            or query in student["full_name"].casefold()
-            or query in student["program"].casefold()
-            or query in student.get("rfid_id", "").casefold()
+            if query in student["full_name"].casefold()
         ]
     return sorted(students, key=lambda row: (row["full_name"].casefold(), row["student_id"]))
 
@@ -699,6 +745,401 @@ def get_student_by_key(root: Path, student_key: str) -> dict[str, str] | None:
     )
 
 
+def has_accounts(root: Path) -> bool:
+    _require_store(root)
+    return bool(_read_store(root, "accounts"))
+
+
+def list_accounts(root: Path) -> list[dict[str, str]]:
+    _require_store(root)
+    return [
+        {
+            key: row[key]
+            for key in (
+                "user_id",
+                "full_name",
+                "username",
+                "role",
+                "created_at",
+                "active",
+                "must_change_password",
+            )
+        }
+        for row in sorted(
+            _read_store(root, "accounts"),
+            key=lambda item: item["username"].casefold(),
+        )
+    ]
+
+
+def create_account(
+    root: Path,
+    full_name: str,
+    username: str,
+    password: str,
+    *,
+    actor_user_id: str | None = None,
+    role: str = "staff",
+) -> str:
+    """Create the initial admin or an account explicitly authorized by an admin."""
+    _require_store(root)
+    full_name = full_name.strip()
+    username = username.strip()
+    if not full_name or not username:
+        raise ValueError("Full name and username are required.")
+    if len(username) < 3:
+        raise ValueError("Username must be at least 3 characters.")
+    _validate_password(password)
+    rows = _read_store(root, "accounts")
+    if any(row["username"].casefold() == username.casefold() for row in rows):
+        raise DataIntegrityError("That username is already in use.")
+    if rows:
+        _require_admin(rows, actor_user_id)
+        if role not in ("admin", "staff"):
+            raise ValueError("Choose the Admin or Staff account role.")
+    else:
+        if actor_user_id is not None or role != "admin":
+            raise DataIntegrityError("The first local account must be the initial administrator.")
+        role = "admin"
+
+    salt = secrets.token_bytes(16)
+    account = {
+        "user_id": str(uuid.uuid4()),
+        "full_name": full_name,
+        "username": username,
+        "password_salt": salt.hex(),
+        "password_hash": _password_digest(password, salt, PASSWORD_HASH_ITERATIONS).hex(),
+        "iterations": str(PASSWORD_HASH_ITERATIONS),
+        "role": role,
+        "created_at": _now(),
+        "active": "1",
+        "must_change_password": "0",
+        "recovery_salt": "",
+        "recovery_hash": "",
+    }
+    rows.append(account)
+    _commit_tables(
+        root,
+        {"accounts": rows},
+        audit=(
+            "create",
+            "account",
+            account["user_id"],
+            None,
+            {"full_name": full_name, "username": username, "role": role},
+        ),
+    )
+    return account["user_id"]
+
+
+def create_initial_admin(
+    root: Path, full_name: str, username: str, password: str
+) -> tuple[str, str]:
+    """Create the first admin and a one-time recovery key shown only to the caller."""
+    if has_accounts(root):
+        raise DataIntegrityError("The initial administrator has already been created.")
+    user_id = create_account(root, full_name, username, password, role="admin")
+    recovery_key = rotate_account_recovery_key(
+        root, user_id, actor_user_id=user_id
+    )
+    return user_id, recovery_key
+
+
+def authenticate(root: Path, username: str, password: str) -> dict[str, str] | None:
+    """Verify a local username/password and return only non-secret account fields."""
+    _require_store(root)
+    row = next(
+        (
+            account
+            for account in _read_store(root, "accounts")
+            if account["username"].casefold() == username.strip().casefold()
+            and account["active"] == "1"
+        ),
+        None,
+    )
+    if row is None:
+        salt = b"\0" * 16
+        iterations = PASSWORD_HASH_ITERATIONS
+        expected = b"\0" * 32
+    else:
+        try:
+            salt = bytes.fromhex(row["password_salt"])
+            iterations = int(row["iterations"])
+            expected = bytes.fromhex(row["password_hash"])
+        except (ValueError, TypeError) as error:
+            raise DataIntegrityError(
+                "The local account credential file is invalid. Restore a protected backup "
+                "or follow your administrator support process."
+            ) from error
+        if (
+            iterations < PASSWORD_HASH_ITERATIONS
+            or iterations > 2_000_000
+            or len(salt) < 16
+            or len(expected) != 32
+        ):
+            raise DataIntegrityError("The local account credential parameters are invalid.")
+    actual = _password_digest(password, salt, iterations)
+    if row is None or not hmac.compare_digest(actual, expected):
+        return None
+    user = {
+        key: row[key]
+        for key in (
+            "user_id",
+            "full_name",
+            "username",
+            "role",
+            "created_at",
+            "active",
+            "must_change_password",
+        )
+    }
+    user["recovery_key_configured"] = "1" if row["recovery_hash"] else "0"
+    return user
+
+
+def reset_account_password(
+    root: Path,
+    user_id: str,
+    new_password: str,
+    *,
+    actor_user_id: str,
+) -> None:
+    """Let an authenticated administrator assign a new password without recovering the old one."""
+    _require_store(root)
+    _validate_password(new_password)
+    rows = _read_store(root, "accounts")
+    _require_admin(rows, actor_user_id)
+    if user_id == actor_user_id:
+        raise DataIntegrityError(
+            "Administrators reset other users' passwords. Change your own password from the sign-in flow."
+        )
+    target = next((row for row in rows if row["user_id"] == user_id), None)
+    if target is None:
+        raise DataIntegrityError("The account to reset was not found.")
+    before = {
+        "full_name": target["full_name"],
+        "username": target["username"],
+        "role": target["role"],
+    }
+    salt = secrets.token_bytes(16)
+    target["password_salt"] = salt.hex()
+    target["password_hash"] = _password_digest(
+        new_password, salt, PASSWORD_HASH_ITERATIONS
+    ).hex()
+    target["iterations"] = str(PASSWORD_HASH_ITERATIONS)
+    target["must_change_password"] = "1"
+    _commit_tables(
+        root,
+        {"accounts": rows},
+        audit=(
+            "reset_password",
+            "account",
+            user_id,
+            before,
+            {**before, "must_change_password": "1"},
+        ),
+    )
+
+
+def change_account_password(
+    root: Path,
+    user_id: str,
+    new_password: str,
+    *,
+    actor_user_id: str,
+) -> None:
+    """Change a signed-in user's password and clear any temporary-password requirement."""
+    _require_store(root)
+    _validate_password(new_password)
+    if actor_user_id != user_id:
+        raise DataIntegrityError("Only account holders may change their own password here.")
+    rows = _read_store(root, "accounts")
+    target = next((row for row in rows if row["user_id"] == user_id), None)
+    if target is None or target["active"] != "1":
+        raise DataIntegrityError("The local account was not found or is inactive.")
+    before = {
+        "full_name": target["full_name"],
+        "username": target["username"],
+        "role": target["role"],
+        "must_change_password": target["must_change_password"],
+    }
+    salt = secrets.token_bytes(16)
+    target["password_salt"] = salt.hex()
+    target["password_hash"] = _password_digest(
+        new_password, salt, PASSWORD_HASH_ITERATIONS
+    ).hex()
+    target["iterations"] = str(PASSWORD_HASH_ITERATIONS)
+    target["must_change_password"] = "0"
+    after = {**before, "must_change_password": "0"}
+    _commit_tables(
+        root,
+        {"accounts": rows},
+        audit=("change_password", "account", user_id, before, after),
+    )
+
+
+def set_account_role(
+    root: Path,
+    user_id: str,
+    role: str,
+    *,
+    actor_user_id: str,
+) -> None:
+    """Promote or demote an account, preserving at least one active administrator."""
+    _require_store(root)
+    if role not in ("admin", "staff"):
+        raise ValueError("Choose the Admin or Staff account role.")
+    rows = _read_store(root, "accounts")
+    _require_admin(rows, actor_user_id)
+    target = next((row for row in rows if row["user_id"] == user_id), None)
+    if target is None or target["active"] != "1":
+        raise DataIntegrityError("The account to change was not found or is inactive.")
+    if target["role"] == role:
+        return
+    if target["role"] == "admin" and role != "admin":
+        active_admins = sum(
+            row["role"] == "admin" and row["active"] == "1" for row in rows
+        )
+        if active_admins <= 1:
+            raise DataIntegrityError(
+                "The last active administrator cannot be demoted."
+            )
+    before = {
+        "full_name": target["full_name"],
+        "username": target["username"],
+        "role": target["role"],
+    }
+    target["role"] = role
+    after = {**before, "role": role}
+    _commit_tables(
+        root,
+        {"accounts": rows},
+        audit=("change_role", "account", user_id, before, after),
+    )
+
+
+def rotate_account_recovery_key(
+    root: Path, user_id: str, *, actor_user_id: str
+) -> str:
+    """Replace this administrator's one-time recovery key and return it for secure storage."""
+    _require_store(root)
+    rows = _read_store(root, "accounts")
+    _require_admin(rows, actor_user_id)
+    if user_id != actor_user_id:
+        raise DataIntegrityError(
+            "An administrator may generate a recovery key only for their own account."
+        )
+    target = next((row for row in rows if row["user_id"] == user_id), None)
+    if target is None:
+        raise DataIntegrityError("The administrator account was not found.")
+    recovery_key = secrets.token_urlsafe(32)
+    salt = secrets.token_bytes(16)
+    before = {"username": target["username"], "recovery_key_configured": bool(target["recovery_hash"])}
+    target["recovery_salt"] = salt.hex()
+    target["recovery_hash"] = _password_digest(
+        recovery_key, salt, PASSWORD_HASH_ITERATIONS
+    ).hex()
+    _commit_tables(
+        root,
+        {"accounts": rows},
+        audit=(
+            "rotate_recovery_key",
+            "account",
+            user_id,
+            before,
+            {"username": target["username"], "recovery_key_configured": True},
+        ),
+    )
+    return recovery_key
+
+
+def recover_admin_access(
+    root: Path, username: str, recovery_key: str, new_password: str
+) -> str | None:
+    """Consume the matching admin's one-time key, reset its password, and rotate the key."""
+    _require_store(root)
+    _validate_password(new_password)
+    rows = _read_store(root, "accounts")
+    target = next(
+        (
+            row for row in rows
+            if row["username"].casefold() == username.strip().casefold()
+            and row["role"] == "admin"
+            and row["active"] == "1"
+        ),
+        None,
+    )
+    try:
+        salt = bytes.fromhex(target["recovery_salt"]) if target else b"\0" * 16
+        expected = bytes.fromhex(target["recovery_hash"]) if target else b"\0" * 32
+    except ValueError as error:
+        raise DataIntegrityError("The administrator recovery data is invalid.") from error
+    if len(salt) < 16 or len(expected) != 32:
+        actual = _password_digest(recovery_key, b"\0" * 16, PASSWORD_HASH_ITERATIONS)
+        hmac.compare_digest(actual, b"\0" * 32)
+        return None
+    actual = _password_digest(recovery_key, salt, PASSWORD_HASH_ITERATIONS)
+    if not hmac.compare_digest(actual, expected):
+        return None
+
+    before = {
+        "full_name": target["full_name"],
+        "username": target["username"],
+        "role": target["role"],
+        "recovery_key_configured": True,
+    }
+    password_salt = secrets.token_bytes(16)
+    target["password_salt"] = password_salt.hex()
+    target["password_hash"] = _password_digest(
+        new_password, password_salt, PASSWORD_HASH_ITERATIONS
+    ).hex()
+    target["iterations"] = str(PASSWORD_HASH_ITERATIONS)
+    target["must_change_password"] = "0"
+    new_recovery_key = secrets.token_urlsafe(32)
+    recovery_salt = secrets.token_bytes(16)
+    target["recovery_salt"] = recovery_salt.hex()
+    target["recovery_hash"] = _password_digest(
+        new_recovery_key, recovery_salt, PASSWORD_HASH_ITERATIONS
+    ).hex()
+    _commit_tables(
+        root,
+        {"accounts": rows},
+        audit=(
+            "recover_admin",
+            "account",
+            target["user_id"],
+            before,
+            {**before, "recovery_key_configured": True},
+        ),
+    )
+    return new_recovery_key
+
+
+def _validate_password(password: str) -> None:
+    if len(password) < PASSWORD_MIN_LENGTH:
+        raise ValueError(
+            f"Password must contain at least {PASSWORD_MIN_LENGTH} characters."
+        )
+
+
+def _password_digest(password: str, salt: bytes, iterations: int) -> bytes:
+    return hashlib.pbkdf2_hmac(
+        "sha256", password.encode("utf-8"), salt, iterations, dklen=32
+    )
+
+
+def _require_admin(accounts: list[dict[str, str]], user_id: str | None) -> None:
+    actor = next(
+        (
+            row for row in accounts
+            if user_id and row["user_id"] == user_id and row["active"] == "1"
+        ),
+        None,
+    )
+    if actor is None or actor["role"] != "admin":
+        raise DataIntegrityError("Only a signed-in administrator may manage local accounts.")
+
+
 def list_courses(root: Path, *, include_archived: bool = True) -> list[dict[str, str]]:
     _require_store(root)
     courses = _read_store(root, "courses")
@@ -720,6 +1161,7 @@ def save_course(
     course_name: str,
     *,
     course_key: str = "",
+    year_levels: str | Iterable[str] | None = None,
 ) -> str:
     _require_store(root)
     course_name = course_name.strip()
@@ -740,10 +1182,29 @@ def save_course(
     )
     if duplicate is not None:
         raise DataIntegrityError("A course with that name already exists.")
+    if year_levels is None:
+        configured_levels = (
+            get_course_year_levels(existing) if existing else []
+        )
+    elif isinstance(year_levels, str):
+        configured_levels = [
+            item.strip()
+            for item in year_levels.replace("\r", "\n").replace("\n", ",").split(",")
+            if item.strip()
+        ]
+    else:
+        configured_levels = [str(item).strip() for item in year_levels if str(item).strip()]
+    normalized_levels: list[str] = []
+    seen_levels: set[str] = set()
+    for level in configured_levels:
+        if level.casefold() not in seen_levels:
+            normalized_levels.append(level)
+            seen_levels.add(level.casefold())
     course = {
         "course_key": course_key or str(uuid.uuid4()),
         "course_name": course_name,
         "archived": existing["archived"] if existing else "0",
+        "year_levels": json.dumps(normalized_levels, ensure_ascii=False),
     }
     if existing is None:
         courses.append(course)
@@ -757,6 +1218,21 @@ def save_course(
         audit=("course_" + action, "course", course["course_key"], before, course),
     )
     return course["course_key"]
+
+
+def get_course_year_levels(course: dict[str, str] | None) -> list[str]:
+    if course is None:
+        return []
+    raw = course.get("year_levels", "").strip()
+    if not raw:
+        return []
+    try:
+        decoded = json.loads(raw)
+    except json.JSONDecodeError:
+        decoded = raw.replace("|", ",").split(",")
+    if not isinstance(decoded, list):
+        return []
+    return [str(level).strip() for level in decoded if str(level).strip()]
 
 
 def archive_course(root: Path, course_key: str, archived: bool = True) -> None:
@@ -970,8 +1446,13 @@ def save_student(root: Path, record: dict[str, str]) -> str:
     if not student_id or not full_name:
         raise ValueError("Student ID and full name are required.")
     course_key = record.get("course_key", "").strip()
-    if course_key and get_course(root, course_key) is None:
-        raise DataIntegrityError("Select an existing course for this student.")
+    if course_key:
+        course = get_course(root, course_key)
+        if course is None:
+            raise DataIntegrityError("Select an existing course for this student.")
+        configured_levels = get_course_year_levels(course)
+    else:
+        configured_levels = []
 
     rows = _read_store(root, "students")
     supplied_key = record.get("student_key", "").strip()
@@ -981,6 +1462,20 @@ def save_student(root: Path, record: dict[str, str]) -> str:
     )
     if existing is None:
         existing = next((row for row in rows if row["student_id"] == student_id), None)
+    year_level = record.get("year_level", "").strip()
+    if (
+        year_level
+        and configured_levels
+        and year_level not in configured_levels
+        and (
+            existing is None
+            or existing.get("course_key", "") != course_key
+            or existing.get("year_level", "") != year_level
+        )
+    ):
+        raise DataIntegrityError(
+            "Choose a year level configured for the student's course."
+        )
     student = {field: record.get(field, "").strip() for field in STUDENT_FIELDS}
     conflicting_number = next(
         (
@@ -1145,6 +1640,11 @@ def _normalize_violation(
             values["course"] = values["course"] or course["course_name"]
         if require_course and course["archived"] == "1":
             raise DataIntegrityError("Archived courses cannot be used for new violation entries.")
+        configured_levels = get_course_year_levels(course)
+        if not existing and configured_levels and values["year_level"] not in configured_levels:
+            raise ValueError(
+                "Choose a year level configured for the selected course."
+            )
     elif require_course:
         raise DataIntegrityError("Select a course before recording a violation.")
 
@@ -1382,6 +1882,7 @@ def add_attachment(root: Path, record_id: str, source: Path) -> dict[str, str]:
     attachment_folder.mkdir(parents=True, exist_ok=True)
     destination = attachment_folder / stored_name
     shutil.copy2(source, destination)
+    _restrict_local_access(destination)
     item = {
         "attachment_id": attachment_id,
         "record_id": record_id,
@@ -1433,15 +1934,20 @@ def create_backup(root: Path) -> Path:
     target = root / "backups" / f"backup-{stamp}"
     target.mkdir(parents=True, exist_ok=False)
     try:
+        _restrict_local_access(target, directory=True)
         for filename, _ in STORE_FILES.values():
             shutil.copy2(root / filename, target / filename)
+            _restrict_local_access(target / filename)
         shutil.copy2(root / ".store_schema_version", target / ".store_schema_version")
+        _restrict_local_access(target / ".store_schema_version")
         legacy = root / "student_violations.csv"
         if legacy.exists():
             shutil.copy2(legacy, target / legacy.name)
+            _restrict_local_access(target / legacy.name)
         attachments = root / "attachments"
         if attachments.is_dir():
             shutil.copytree(attachments, target / "attachments")
+            _restrict_local_access(target / "attachments", directory=True)
     except OSError:
         shutil.rmtree(target)
         raise
@@ -1465,6 +1971,8 @@ def restore_backup(root: Path, source: Path) -> Path:
     staging = _prepare_backup_stage(source, parent=root.parent)
     safety_backup: Path | None = None
     try:
+        if not (source / "accounts.csv").is_file():
+            shutil.copy2(root / "accounts.csv", staging / "accounts.csv")
         safety_backup = create_backup(root)
         try:
             for filename, _ in STORE_FILES.values():
@@ -1486,6 +1994,7 @@ def restore_backup(root: Path, source: Path) -> Path:
                 shutil.rmtree(attachments)
             if staged_attachments.is_dir():
                 shutil.copytree(staged_attachments, attachments)
+            _restrict_local_access(attachments, directory=True)
             _validate_store_snapshot(root)
         except (OSError, ImportValidationError, DataIntegrityError, ValueError) as error:
             try:
@@ -1512,7 +2021,7 @@ def _prepare_backup_stage(source: Path, *, parent: Path | None = None) -> Path:
         for collection, (filename, _) in STORE_FILES.items():
             path = source / filename
             if not path.is_file():
-                if collection == "clearance_reviews":
+                if collection in ("clearance_reviews", "accounts"):
                     continue
                 raise ImportValidationError(
                     f"This backup is missing {filename}; no data were restored."
@@ -1827,6 +2336,21 @@ def import_collection(
                 "The following course keys are not in the local course list: "
                 + ", ".join(unknown_course_keys)
             )
+        courses_by_key = {
+            course["course_key"]: course for course in _read_store(root, "courses")
+        }
+        for row in records:
+            course = courses_by_key.get(row.get("course_key", ""))
+            configured_levels = get_course_year_levels(course)
+            if (
+                row.get("year_level", "")
+                and configured_levels
+                and row["year_level"] not in configured_levels
+            ):
+                raise ImportValidationError(
+                    f"Student {row['student_id']} has a year level not configured "
+                    f"for course {course['course_name']}."
+                )
     elif collection == "violations":
         known_students = {row["student_key"] for row in _read_store(root, "students")}
         missing_students = sorted(
@@ -2149,6 +2673,85 @@ def _ensure_store_files(root: Path) -> None:
             _write_csv_atomic(path, fields, [])
 
 
+def _secure_store(root: Path) -> None:
+    root = Path(root)
+    for filename, _ in STORE_FILES.values():
+        _restrict_local_access(root / filename)
+    marker = root / ".store_schema_version"
+    if marker.is_file():
+        _restrict_local_access(marker)
+    legacy = root / "student_violations.csv"
+    if legacy.is_file():
+        _restrict_local_access(legacy)
+    attachments = root / "attachments"
+    attachments.mkdir(exist_ok=True)
+    _restrict_local_access(attachments, directory=True)
+    backup_directory = root / "backups"
+    if backup_directory.exists():
+        _restrict_local_access(backup_directory, directory=True)
+    if os.name != "nt":
+        for folder in (attachments, backup_directory):
+            if not folder.is_dir():
+                continue
+            for child in folder.rglob("*"):
+                if child.is_symlink():
+                    continue
+                _restrict_local_access(child, directory=child.is_dir())
+
+
+_cached_windows_sid: str | None = None
+
+
+def _restrict_local_access(path: Path, *, directory: bool = False) -> None:
+    """Restrict local data access to this user plus Windows administrators/system."""
+    path = Path(path)
+    if os.name != "nt":
+        os.chmod(path, 0o700 if directory else 0o600)
+        return
+
+    global _cached_windows_sid
+    if _cached_windows_sid is None:
+        identity = subprocess.run(
+            ["whoami", "/user", "/fo", "csv", "/nh"],
+            check=True,
+            capture_output=True,
+            text=True,
+        )
+        identity_rows = list(csv.reader(identity.stdout.splitlines()))
+        if not identity_rows or len(identity_rows[0]) < 2:
+            raise OSError("Could not determine the current Windows user for data permissions.")
+        _cached_windows_sid = identity_rows[0][-1].strip()
+        if not _cached_windows_sid.startswith("S-"):
+            raise OSError("Could not determine the current Windows user SID for data permissions.")
+    user_sid = _cached_windows_sid
+    grants = [
+        f"*{user_sid}:(F)",
+        "*S-1-5-18:(F)",
+        "*S-1-5-32-544:(F)",
+    ]
+    command = ["icacls", str(path), "/inheritance:r", "/grant:r", *grants]
+    if directory:
+        command.extend(["/T", "/C"])
+    commands = [command]
+    if directory:
+        inherited_grants = [
+            f"*{user_sid}:(OI)(CI)(F)",
+            "*S-1-5-18:(OI)(CI)(F)",
+            "*S-1-5-32-544:(OI)(CI)(F)",
+        ]
+        commands.append(
+            ["icacls", str(path), "/grant", *inherited_grants, "/T", "/C"]
+        )
+    for acl_command in commands:
+        result = subprocess.run(acl_command, capture_output=True, text=True)
+        if result.returncode:
+            detail = (result.stderr or result.stdout).strip()
+            raise OSError(
+                f"Could not restrict permissions for {path.name}: "
+                f"{detail or 'icacls returned an error.'}"
+            )
+
+
 def _read_store(root: Path, collection: str) -> list[dict[str, str]]:
     if collection not in STORE_FILES:
         raise ValueError(f"Unknown data collection: {collection}")
@@ -2181,14 +2784,18 @@ def _read_raw_store(root: Path, collection: str) -> list[dict[str, str]]:
         return []
     current_fields = STORE_FILES[collection][1]
     allowed_fields = {
+        "courses": (list(current_fields), list(COURSE_FIELDS_V5)),
         "students": (
             list(current_fields),
+            list(STUDENT_FIELDS_V5),
+            list(STUDENT_FIELDS_V4),
             list(STUDENT_FIELDS_V2),
             list(LEGACY_STUDENT_FIELDS),
             list(LEGACY_STUDENT_FIELDS_WITH_RFID),
         ),
         "violations": (
             list(current_fields),
+            list(VIOLATION_FIELDS_V4),
             list(VIOLATION_FIELDS_V3),
             list(LEGACY_VIOLATION_FIELDS_V2),
             list(LEGACY_VIOLATION_FIELDS),
@@ -2199,6 +2806,7 @@ def _read_raw_store(root: Path, collection: str) -> list[dict[str, str]]:
             list(LEGACY_CLEARANCE_FIELDS),
         ),
         "clearance_reviews": (list(current_fields),),
+        "accounts": (list(current_fields), list(ACCOUNT_FIELDS_V6)),
     }.get(collection, (list(current_fields),))
     try:
         with path.open("r", encoding="utf-8-sig", newline="") as source:
@@ -2255,6 +2863,7 @@ def _commit_tables(
             for destination, temporary_path in staged.items():
                 os.replace(temporary_path, destination)
                 replaced.append(destination)
+                _restrict_local_access(destination)
         except OSError:
             for destination in reversed(replaced):
                 original = originals[destination]
@@ -2277,6 +2886,7 @@ def _write_csv_atomic(
     temporary_path = _stage_csv(destination, fields, records)
     try:
         os.replace(temporary_path, destination)
+        _restrict_local_access(destination)
     except OSError:
         temporary_path.unlink(missing_ok=True)
         raise
@@ -2459,6 +3069,7 @@ def _write_bytes_atomic(destination: Path, content: bytes) -> None:
             temporary_path = Path(output.name)
             output.write(content)
         os.replace(temporary_path, destination)
+        _restrict_local_access(destination)
     except OSError:
         if temporary_path is not None:
             temporary_path.unlink(missing_ok=True)

@@ -1,4 +1,5 @@
 import csv
+import json
 import tempfile
 import unittest
 from pathlib import Path
@@ -241,7 +242,7 @@ class DatabaseTests(unittest.TestCase):
                 },
             )
 
-    def test_card_id_is_distinct_and_exact_lookup_works(self) -> None:
+    def test_manual_student_search_matches_names_not_card_ids(self) -> None:
         self.initialize_store()
         database.create_student(
             self.folder,
@@ -260,7 +261,10 @@ class DatabaseTests(unittest.TestCase):
             "Ada",
         )
         self.assertIsNone(database.find_student_by_card(self.folder, "card-abc-01"))
-        self.assertEqual(len(database.list_students(self.folder, "CARD-ABC")), 1)
+        self.assertEqual(database.list_students(self.folder, "CARD-ABC"), [])
+        self.assertEqual(
+            database.list_students(self.folder, "Ada")[0]["student_id"], "OFFICIAL-1001"
+        )
 
     def test_duplicate_card_id_rejected_for_create_and_update(self) -> None:
         self.initialize_store()
@@ -543,8 +547,406 @@ class DatabaseTests(unittest.TestCase):
         self.assertTrue((self.folder / "clearance_reviews.csv").is_file())
         self.assertEqual(
             (self.folder / ".store_schema_version").read_text(encoding="ascii").strip(),
-            "4",
+            "7",
         )
+
+    def test_account_passwords_are_salted_hashed_and_admin_managed(self) -> None:
+        self.initialize_store()
+        with self.assertRaisesRegex(ValueError, "at least 12"):
+            database.create_account(self.folder, "Admin User", "admin", "short", role="admin")
+
+        admin_id, recovery_key = database.create_initial_admin(
+            self.folder,
+            "Admin User",
+            "admin",
+            "correct-horse-battery-1",
+        )
+        account_rows = database._read_store(self.folder, "accounts")
+        self.assertEqual(account_rows[0]["role"], "admin")
+        self.assertTrue(account_rows[0]["recovery_hash"])
+        self.assertNotEqual(account_rows[0]["recovery_hash"], recovery_key)
+        self.assertNotEqual(
+            account_rows[0]["password_hash"], "correct-horse-battery-1"
+        )
+        self.assertEqual(len(account_rows[0]["password_salt"]), 32)
+        self.assertEqual(account_rows[0]["iterations"], str(database.PASSWORD_HASH_ITERATIONS))
+        self.assertIsNone(
+            database.authenticate(self.folder, "admin", "wrong-password-123")
+        )
+        signed_in = database.authenticate(
+            self.folder, "ADMIN", "correct-horse-battery-1"
+        )
+        self.assertEqual(signed_in["user_id"], admin_id)
+        self.assertNotIn("password_hash", signed_in)
+        self.assertNotIn("password_salt", signed_in)
+
+        with self.assertRaisesRegex(database.DataIntegrityError, "administrator"):
+            database.create_account(
+                self.folder,
+                "Unapproved User",
+                "staff",
+                "another-password-123",
+            )
+        staff_id = database.create_account(
+            self.folder,
+            "Staff User",
+            "staff",
+            "another-password-123",
+            actor_user_id=admin_id,
+        )
+        self.assertEqual(database.list_accounts(self.folder)[1]["role"], "staff")
+        database.set_account_role(
+            self.folder, staff_id, "admin", actor_user_id=admin_id
+        )
+        self.assertEqual(
+            next(row for row in database.list_accounts(self.folder) if row["user_id"] == staff_id)["role"],
+            "admin",
+        )
+        database.set_account_role(
+            self.folder, staff_id, "staff", actor_user_id=admin_id
+        )
+        with self.assertRaisesRegex(database.DataIntegrityError, "last active"):
+            database.set_account_role(
+                self.folder, admin_id, "staff", actor_user_id=admin_id
+            )
+        with self.assertRaisesRegex(database.DataIntegrityError, "administrator"):
+            database.set_account_role(
+                self.folder, admin_id, "staff", actor_user_id=staff_id
+            )
+        with self.assertRaisesRegex(database.DataIntegrityError, "administrator"):
+            database.reset_account_password(
+                self.folder,
+                staff_id,
+                "reset-password-1234",
+                actor_user_id=staff_id,
+            )
+        with self.assertRaisesRegex(database.DataIntegrityError, "other users"):
+            database.reset_account_password(
+                self.folder,
+                admin_id,
+                "reset-admin-password-1234",
+                actor_user_id=admin_id,
+            )
+        with self.assertRaisesRegex(database.DataIntegrityError, "Only account holders"):
+            database.change_account_password(
+                self.folder,
+                staff_id,
+                "admin-set-password-12345",
+                actor_user_id=admin_id,
+            )
+        database.reset_account_password(
+            self.folder,
+            staff_id,
+            "reset-password-1234",
+            actor_user_id=admin_id,
+        )
+        self.assertIsNone(
+            database.authenticate(self.folder, "staff", "another-password-123")
+        )
+        temporary_login = database.authenticate(
+            self.folder, "staff", "reset-password-1234"
+        )
+        self.assertEqual(temporary_login["user_id"], staff_id)
+        self.assertEqual(temporary_login["must_change_password"], "1")
+        database.change_account_password(
+            self.folder,
+            staff_id,
+            "staff-new-password-123",
+            actor_user_id=staff_id,
+        )
+        final_login = database.authenticate(
+            self.folder, "staff", "staff-new-password-123"
+        )
+        self.assertEqual(final_login["must_change_password"], "0")
+        audit_actions = [
+            row["action"] for row in database.list_audit_history(self.folder)
+        ]
+        self.assertIn("change_role", audit_actions)
+        self.assertIn("reset_password", audit_actions)
+        self.assertIn("change_password", audit_actions)
+        audit_text = json.dumps(database.list_audit_history(self.folder))
+        self.assertNotIn("reset-password-1234", audit_text)
+        self.assertNotIn(recovery_key, audit_text)
+
+    def test_one_time_recovery_key_recovers_admin_and_rotates(self) -> None:
+        self.initialize_store()
+        admin_id, recovery_key = database.create_initial_admin(
+            self.folder,
+            "Admin User",
+            "admin",
+            "correct-horse-battery-1",
+        )
+        self.assertIsNone(
+            database.recover_admin_access(
+                self.folder,
+                "admin",
+                "incorrect-recovery-key",
+                "new-admin-password-123",
+            )
+        )
+        replacement_key = database.recover_admin_access(
+            self.folder,
+            "admin",
+            recovery_key,
+            "new-admin-password-123",
+        )
+        self.assertTrue(replacement_key)
+        self.assertNotEqual(replacement_key, recovery_key)
+        self.assertIsNone(
+            database.recover_admin_access(
+                self.folder,
+                "admin",
+                recovery_key,
+                "another-admin-password-123",
+            )
+        )
+        signed_in = database.authenticate(
+            self.folder, "admin", "new-admin-password-123"
+        )
+        self.assertEqual(signed_in["user_id"], admin_id)
+        self.assertEqual(signed_in["role"], "admin")
+        second_replacement_key = database.recover_admin_access(
+            self.folder,
+            "admin",
+            replacement_key,
+            "second-admin-password-123",
+        )
+        self.assertTrue(second_replacement_key)
+        self.assertIsNone(
+            database.recover_admin_access(
+                self.folder,
+                "admin",
+                replacement_key,
+                "third-admin-password-123",
+            )
+        )
+
+    def test_v6_account_schema_migrates_credentials_and_role(self) -> None:
+        self.initialize_store()
+        admin_id, _ = database.create_initial_admin(
+            self.folder,
+            "Admin User",
+            "admin",
+            "correct-horse-battery-1",
+        )
+        staff_id = database.create_account(
+            self.folder,
+            "Staff User",
+            "staff",
+            "another-password-123",
+            actor_user_id=admin_id,
+        )
+        legacy_rows = database._read_store(self.folder, "accounts")
+        with (self.folder / "accounts.csv").open(
+            "w", encoding="utf-8-sig", newline=""
+        ) as output:
+            writer = csv.DictWriter(output, fieldnames=database.ACCOUNT_FIELDS_V6)
+            writer.writeheader()
+            writer.writerows(
+                {field: row[field] for field in database.ACCOUNT_FIELDS_V6}
+                for row in legacy_rows
+            )
+        (self.folder / ".store_schema_version").write_text("6\n", encoding="ascii")
+
+        database.initialize_store(self.folder)
+
+        self.assertEqual(
+            (self.folder / ".store_schema_version").read_text(encoding="ascii").strip(),
+            "7",
+        )
+        migrated = database.list_accounts(self.folder)
+        self.assertEqual(
+            {row["user_id"]: row["role"] for row in migrated},
+            {admin_id: "admin", staff_id: "staff"},
+        )
+        migrated_admin = database.authenticate(
+            self.folder, "admin", "correct-horse-battery-1"
+        )
+        self.assertEqual(migrated_admin["must_change_password"], "0")
+        self.assertEqual(migrated_admin["recovery_key_configured"], "0")
+        self.assertTrue(
+            database.rotate_account_recovery_key(
+                self.folder,
+                admin_id,
+                actor_user_id=admin_id,
+            )
+        )
+        self.assertEqual(
+            database.authenticate(
+                self.folder, "staff", "another-password-123"
+            )["must_change_password"],
+            "0",
+        )
+
+    def test_student_contact_number_persists_and_exports(self) -> None:
+        self.initialize_store()
+        database.create_student(
+            self.folder,
+            {
+                "student_id": "1001",
+                "full_name": "Ada",
+                "college": "College of Arts and Sciences",
+                "program": "Sample program",
+                "section": "A",
+                "contact_number": "+63 912 345 6789",
+            },
+        )
+        student = database.get_student(self.folder, "1001")
+        self.assertEqual(student["contact_number"], "+63 912 345 6789")
+
+        exported = self.folder / "students-export.csv"
+        database.export_collection(self.folder, "students", exported)
+        with exported.open(encoding="utf-8-sig", newline="") as source:
+            row = next(csv.DictReader(source))
+        self.assertEqual(row["contact_number"], "+63 912 345 6789")
+
+    def test_violation_keeps_subject_teacher_and_entered_by_identity(self) -> None:
+        self.initialize_store()
+        self.add_student()
+        self.create_violation(
+            {
+                "student_key": self.student_key(),
+                "date": "2026-01-02",
+                "violation_type": "Manual record",
+                "violation_class": "B",
+                "subject_teacher": "Subject Teacher",
+                "noted_by": "Signed-in OSA staff",
+            }
+        )
+        record = database.list_violations(self.folder, self.student_key())[0]
+        self.assertEqual(record["subject_teacher"], "Subject Teacher")
+        self.assertEqual(record["noted_by"], "Signed-in OSA staff")
+
+    def test_summer_calendar_period_can_be_selected_manually(self) -> None:
+        self.initialize_store()
+        self.add_student()
+        course_key = self.course_key()
+        database.save_course_year(
+            self.folder,
+            course_key,
+            "2026-2027",
+            [
+                {
+                    "semester": "Summer",
+                    "start_date": "2026-06-01",
+                    "end_date": "2026-08-31",
+                }
+            ],
+        )
+        period = database.list_course_periods(self.folder, course_key)[0]
+        self.create_violation(
+            {
+                "student_key": self.student_key(),
+                "course_key": course_key,
+                "calendar_period_key": period["period_key"],
+                "date": "2026-01-02",
+                "violation_type": "Manual summer selection",
+                "violation_class": "A",
+            }
+        )
+        saved = database.list_violations(self.folder, self.student_key())[0]
+        self.assertEqual(saved["semester"], "Summer")
+        self.assertEqual(saved["school_year"], "2026-2027")
+
+    def test_course_owns_year_levels_and_new_violation_must_use_configured_level(self) -> None:
+        self.initialize_store()
+        self.add_student()
+        course_key = self.course_key()
+        database.save_course(
+            self.folder,
+            "Sample program",
+            course_key=course_key,
+            year_levels="1st Year, 2nd Year",
+        )
+        course = database.get_course(self.folder, course_key)
+        self.assertEqual(
+            database.get_course_year_levels(course), ["1st Year", "2nd Year"]
+        )
+        with self.assertRaisesRegex(database.DataIntegrityError, "configured"):
+            database.update_student(
+                self.folder,
+                self.student_key(),
+                {
+                    **database.get_student_by_key(self.folder, self.student_key()),
+                    "year_level": "3rd Year",
+                },
+            )
+        with self.assertRaisesRegex(ValueError, "year level configured"):
+            self.create_violation(
+                {
+                    "student_key": self.student_key(),
+                    "course_key": course_key,
+                    "date": "2026-01-02",
+                    "year_level": "3rd Year",
+                    "violation_type": "Invalid year level",
+                    "violation_class": "A",
+                }
+            )
+
+    def test_v5_course_schema_migrates_with_unconfigured_year_levels(self) -> None:
+        self.initialize_store()
+        course_key = database.save_course(self.folder, "Sample program")
+        course_path = self.folder / "courses.csv"
+        course = database.get_course(self.folder, course_key)
+        with course_path.open("w", encoding="utf-8-sig", newline="") as output:
+            writer = csv.DictWriter(output, fieldnames=database.COURSE_FIELDS_V5)
+            writer.writeheader()
+            writer.writerow(
+                {field: course[field] for field in database.COURSE_FIELDS_V5}
+            )
+        (self.folder / ".store_schema_version").write_text("5\n", encoding="ascii")
+
+        database.initialize_store(self.folder)
+
+        migrated = database.get_course(self.folder, course_key)
+        self.assertEqual(database.get_course_year_levels(migrated), [])
+        self.assertEqual(
+            (self.folder / ".store_schema_version").read_text(encoding="ascii").strip(),
+            "7",
+        )
+
+    def test_v4_store_migration_preserves_links_and_adds_blank_new_fields(self) -> None:
+        self.initialize_store()
+        self.add_student()
+        student_key = self.student_key()
+        record_id = self.create_violation(
+            {
+                "student_key": student_key,
+                "date": "2026-01-02",
+                "violation_type": "Prior record",
+                "subject_teacher": "Prior teacher",
+                "noted_by": "Prior user",
+            }
+        )
+        student_path = self.folder / "students.csv"
+        students = database._read_store(self.folder, "students")
+        with student_path.open("w", encoding="utf-8-sig", newline="") as output:
+            writer = csv.DictWriter(output, fieldnames=database.STUDENT_FIELDS_V4)
+            writer.writeheader()
+            writer.writerows(
+                {field: row[field] for field in database.STUDENT_FIELDS_V4}
+                for row in students
+            )
+        violation_path = self.folder / "violations.csv"
+        violations = database._read_store(self.folder, "violations")
+        with violation_path.open("w", encoding="utf-8-sig", newline="") as output:
+            writer = csv.DictWriter(output, fieldnames=database.VIOLATION_FIELDS_V4)
+            writer.writeheader()
+            writer.writerows(
+                {field: row[field] for field in database.VIOLATION_FIELDS_V4}
+                for row in violations
+            )
+        (self.folder / ".store_schema_version").write_text("4\n", encoding="ascii")
+
+        database.initialize_store(self.folder)
+
+        student = database.get_student_by_key(self.folder, student_key)
+        violation = database.list_violations(self.folder, student_key)[0]
+        self.assertEqual(student["contact_number"], "")
+        self.assertEqual(violation["record_id"], record_id)
+        self.assertEqual(violation["subject_teacher"], "")
+        self.assertEqual(violation["noted_by"], "")
+        self.assertTrue(database.authenticate(self.folder, "not-yet-created", "x" * 12) is None)
 
     def test_duplicate_legacy_student_numbers_block_migration(self) -> None:
         students_path = self.folder / "students.csv"

@@ -2,6 +2,7 @@ import os
 import sys
 from datetime import date, datetime
 from pathlib import Path
+from typing import Callable
 import tkinter as tk
 from tkinter import filedialog, messagebox, ttk
 
@@ -91,7 +92,9 @@ class ViolationApp(tk.Tk):
         self.iconphoto(True, self.brand_seal)
         self.database_root = application_directory()
         self.database_path = self.database_root / DATABASE_FILENAME
+        self.current_user: dict[str, str] | None = None
         self.setup_surface: ttk.Frame | None = None
+        self.auth_surface: ttk.Frame | None = None
         self.shell: ttk.Frame | None = None
         self.main_area: ttk.Frame | None = None
         self.page_area: ttk.Frame | None = None
@@ -559,9 +562,618 @@ class ViolationApp(tk.Tk):
         if self.setup_surface is not None:
             self.setup_surface.destroy()
             self.setup_surface = None
-        if self.shell is None:
-            self._build_shell()
-        self.show_home()
+        if database.has_accounts(self.database_root):
+            self.show_login()
+        else:
+            self.show_initial_admin_setup()
+
+    def _auth_card(self, title: str, description: str) -> ttk.Frame:
+        if self.shell is not None:
+            self.shell.destroy()
+            self.shell = None
+            self.main_area = None
+            self.page_area = None
+        if self.auth_surface is not None:
+            self.auth_surface.destroy()
+        self.auth_surface = ttk.Frame(self, style="App.TFrame", padding=32)
+        self.auth_surface.pack(fill="both", expand=True)
+        self.auth_surface.columnconfigure(0, weight=1)
+        self.auth_surface.rowconfigure(0, weight=1)
+        card = ttk.Frame(self.auth_surface, style="Card.TFrame", padding=30)
+        card.grid(row=0, column=0)
+        brand = ttk.Frame(card, style="Hero.TFrame", padding=(16, 12))
+        brand.pack(fill="x", pady=(0, 20))
+        brand.columnconfigure(1, weight=1)
+        ttk.Label(brand, image=self.brand_seal, style="SetupBrandLogo.TLabel").grid(
+            row=0, column=0, rowspan=2, padx=(0, 14), sticky="ns"
+        )
+        ttk.Label(
+            brand,
+            text="Dr. Yanga’s\nColleges Inc.",
+            style="SetupBrand.TLabel",
+            justify="left",
+        ).grid(row=0, column=1, sticky="sw")
+        ttk.Label(
+            brand, text="E L I D A   C A M P U S", style="SetupCampus.TLabel"
+        ).grid(row=1, column=1, sticky="nw", pady=(3, 0))
+        ttk.Label(card, text=title, style="SetupTitle.TLabel").pack(
+            anchor="w", pady=(0, 6)
+        )
+        ttk.Label(
+            card,
+            text=description,
+            style="CardBody.TLabel",
+            wraplength=560,
+            justify="left",
+        ).pack(anchor="w", pady=(0, 16))
+        return card
+
+    def show_initial_admin_setup(self) -> None:
+        card = self._auth_card(
+            "Create the first administrator",
+            "Choose a private password for the first local administrator. A one-time recovery key "
+            "will be shown after setup; store it somewhere separate from this computer.",
+        )
+        self._account_form(card, initial_admin=True)
+
+    def show_login(self, error_text: str = "") -> None:
+        card = self._auth_card(
+            "Sign in",
+            "Use your local OSA account to access this device’s student records.",
+        )
+        form = ttk.Frame(card, style="Card.TFrame")
+        form.pack(fill="x")
+        username_var = tk.StringVar(self)
+        password_var = tk.StringVar(self)
+        ttk.Label(form, text="Username", style="CardMuted.TLabel").pack(anchor="w")
+        username_entry = ttk.Entry(form, textvariable=username_var)
+        username_entry.pack(fill="x", pady=(3, 10))
+        ttk.Label(form, text="Password", style="CardMuted.TLabel").pack(anchor="w")
+        password_entry = ttk.Entry(form, textvariable=password_var, show="•")
+        password_entry.pack(fill="x", pady=(3, 8))
+        status = tk.StringVar(self, value=error_text)
+        ttk.Label(
+            form,
+            textvariable=status,
+            style="CardMuted.TLabel",
+            wraplength=540,
+        ).pack(anchor="w", pady=(2, 8))
+
+        def sign_in(_event: object = None) -> None:
+            try:
+                user = database.authenticate(
+                    self.database_root, username_var.get(), password_var.get()
+                )
+            except (database.DataIntegrityError, OSError) as error:
+                status.set(str(error))
+                return
+            if user is None:
+                status.set("Username or password is incorrect.")
+                password_var.set("")
+                return
+            self.current_user = user
+            if user.get("must_change_password") == "1":
+                self._require_password_change(user)
+                return
+            self._ensure_admin_recovery_key(user)
+            if self.auth_surface is not None:
+                self.auth_surface.destroy()
+                self.auth_surface = None
+            if self.shell is None:
+                self._build_shell()
+            self.show_home()
+
+        ttk.Button(
+            form, text="Sign in", style="Primary.TButton", command=sign_in
+        ).pack(anchor="e", pady=(6, 8))
+        ttk.Label(
+            form,
+            text=(
+                "Forgot your password? Ask a local administrator to reset it. "
+                "If the sole administrator is locked out, use the one-time recovery key. "
+                "Passwords cannot be retrieved."
+            ),
+            style="CardMuted.TLabel",
+            wraplength=540,
+            justify="left",
+        ).pack(anchor="w", pady=(8, 0))
+        ttk.Button(
+            form,
+            text="Recover administrator access",
+            style="Secondary.TButton",
+            command=self._recover_admin_access_dialog,
+        ).pack(anchor="w", pady=(10, 0))
+        username_entry.focus_set()
+        username_entry.bind("<Return>", lambda _event: password_entry.focus_set())
+        password_entry.bind("<Return>", sign_in)
+
+    def _account_form(
+        self,
+        parent: ttk.Frame,
+        *,
+        initial_admin: bool,
+        actor_user_id: str | None = None,
+        on_created: Callable[[], None] | None = None,
+    ) -> None:
+        variables = {
+            key: tk.StringVar(parent)
+            for key in ("full_name", "username", "password", "confirm_password")
+        }
+        for label, field in (
+            ("Full Name", "full_name"),
+            ("Username", "username"),
+            ("Password", "password"),
+            ("Confirm Password", "confirm_password"),
+        ):
+            ttk.Label(parent, text=label, style="CardMuted.TLabel").pack(anchor="w")
+            ttk.Entry(
+                parent,
+                textvariable=variables[field],
+                show="•" if "password" in field else "",
+            ).pack(fill="x", pady=(3, 9))
+        role_var = tk.StringVar(parent, value="staff")
+        if not initial_admin:
+            ttk.Label(parent, text="Account role", style="CardMuted.TLabel").pack(
+                anchor="w"
+            )
+            ttk.Combobox(
+                parent,
+                textvariable=role_var,
+                values=("staff", "admin"),
+                state="readonly",
+            ).pack(fill="x", pady=(3, 9))
+        status = tk.StringVar(parent)
+        ttk.Label(parent, textvariable=status, style="CardMuted.TLabel").pack(
+            anchor="w", pady=(0, 8)
+        )
+
+        def save() -> None:
+            password = variables["password"].get()
+            if password != variables["confirm_password"].get():
+                status.set("Passwords do not match.")
+                return
+            try:
+                if initial_admin:
+                    _, recovery_key = database.create_initial_admin(
+                        self.database_root,
+                        variables["full_name"].get(),
+                        variables["username"].get(),
+                        password,
+                    )
+                else:
+                    database.create_account(
+                        self.database_root,
+                        variables["full_name"].get(),
+                        variables["username"].get(),
+                        password,
+                        actor_user_id=actor_user_id,
+                        role=role_var.get(),
+                    )
+            except (ValueError, OSError, database.DataIntegrityError) as error:
+                status.set(str(error))
+                return
+            if initial_admin:
+                self._show_recovery_key_once(recovery_key)
+                self.show_login("Administrator account created. Sign in to continue.")
+            else:
+                parent.winfo_toplevel().destroy()
+                if on_created is not None:
+                    on_created()
+
+        ttk.Button(
+            parent,
+            text="Create administrator" if initial_admin else "Create account",
+            style="Primary.TButton",
+            command=save,
+        ).pack(anchor="e", pady=(8, 0))
+
+    def _show_recovery_key_once(self, recovery_key: str) -> None:
+        dialog = tk.Toplevel(self)
+        dialog.title("Store administrator recovery key")
+        dialog.transient(self)
+        dialog.grab_set()
+        dialog.configure(background=COLORS["background"])
+        body = ttk.Frame(dialog, style="App.TFrame", padding=24)
+        body.pack(fill="both", expand=True)
+        ttk.Label(body, text="Save this key separately", style="PageTitle.TLabel").pack(
+            anchor="w", pady=(0, 8)
+        )
+        ttk.Label(
+            body,
+            text=(
+                "It is shown only once and can reset the administrator password. "
+                "Anyone with this key and local access can recover the account. "
+                "Do not save it in this app folder."
+            ),
+            style="Muted.TLabel",
+            wraplength=540,
+            justify="left",
+        ).pack(anchor="w", pady=(0, 12))
+        key_var = tk.StringVar(dialog, value=recovery_key)
+        ttk.Entry(body, textvariable=key_var, state="readonly").pack(
+            fill="x", pady=(0, 12)
+        )
+        buttons = ttk.Frame(body, style="App.TFrame")
+        buttons.pack(fill="x")
+
+        def copy_key() -> None:
+            dialog.clipboard_clear()
+            dialog.clipboard_append(recovery_key)
+            messagebox.showinfo(
+                "Recovery key copied",
+                "Store the copied key in an approved password manager or another secure location.",
+                parent=dialog,
+            )
+
+        ttk.Button(
+            buttons,
+            text="Copy key",
+            style="Secondary.TButton",
+            command=copy_key,
+        ).pack(side="left")
+        ttk.Button(
+            buttons,
+            text="I have stored it",
+            style="Primary.TButton",
+            command=dialog.destroy,
+        ).pack(side="right")
+
+    def _require_password_change(self, user: dict[str, str]) -> None:
+        card = self._auth_card(
+            "Set a new password",
+            "Your administrator assigned a temporary password. Choose a new password before accessing any records.",
+        )
+        password_var = tk.StringVar(card)
+        confirm_var = tk.StringVar(card)
+        status = tk.StringVar(card)
+        for label, variable in (
+            ("New password (minimum 12 characters)", password_var),
+            ("Confirm new password", confirm_var),
+        ):
+            ttk.Label(card, text=label, style="CardMuted.TLabel").pack(anchor="w")
+            ttk.Entry(card, textvariable=variable, show="•").pack(
+                fill="x", pady=(3, 10)
+            )
+        ttk.Label(card, textvariable=status, style="CardMuted.TLabel").pack(anchor="w")
+
+        def save() -> None:
+            if password_var.get() != confirm_var.get():
+                status.set("Passwords do not match.")
+                return
+            try:
+                database.change_account_password(
+                    self.database_root,
+                    user["user_id"],
+                    password_var.get(),
+                    actor_user_id=user["user_id"],
+                )
+                updated_user = database.authenticate(
+                    self.database_root, user["username"], password_var.get()
+                )
+            except (ValueError, OSError, database.DataIntegrityError) as error:
+                status.set(str(error))
+                return
+            if updated_user is None:
+                status.set("The new password could not be verified. Please try again.")
+                return
+            self.current_user = updated_user
+            self._ensure_admin_recovery_key(updated_user)
+            if self.auth_surface is not None:
+                self.auth_surface.destroy()
+                self.auth_surface = None
+            if self.shell is None:
+                self._build_shell()
+            self.show_home()
+
+        ttk.Button(
+            card, text="Save new password", style="Primary.TButton", command=save
+        ).pack(anchor="e", pady=(12, 0))
+
+    def _ensure_admin_recovery_key(self, user: dict[str, str]) -> None:
+        if (
+            user.get("role") != "admin"
+            or user.get("recovery_key_configured") == "1"
+        ):
+            return
+        try:
+            recovery_key = database.rotate_account_recovery_key(
+                self.database_root,
+                user["user_id"],
+                actor_user_id=user["user_id"],
+            )
+        except (OSError, database.DataIntegrityError) as error:
+            messagebox.showwarning(
+                "Recovery key unavailable",
+                "Your account is signed in, but a recovery key could not be saved. "
+                "Use Manage local accounts to retry before signing out.\n\n"
+                f"{error}",
+                parent=self,
+            )
+            return
+        user["recovery_key_configured"] = "1"
+        self._show_recovery_key_once(recovery_key)
+
+    def _recover_admin_access_dialog(self) -> None:
+        dialog = tk.Toplevel(self)
+        dialog.title("Recover administrator access")
+        dialog.transient(self)
+        dialog.grab_set()
+        dialog.configure(background=COLORS["background"])
+        body = ttk.Frame(dialog, style="App.TFrame", padding=24)
+        body.pack(fill="both", expand=True)
+        ttk.Label(
+            body,
+            text="Recover administrator access",
+            style="PageTitle.TLabel",
+        ).pack(anchor="w", pady=(0, 8))
+        ttk.Label(
+            body,
+            text="This requires the one-time recovery key and resets only the matching administrator account.",
+            style="Muted.TLabel",
+            wraplength=520,
+        ).pack(anchor="w", pady=(0, 12))
+        values = {
+            key: tk.StringVar(dialog)
+            for key in ("username", "recovery_key", "password", "confirm")
+        }
+        for label, key in (
+            ("Administrator username", "username"),
+            ("One-time recovery key", "recovery_key"),
+            ("New password (minimum 12 characters)", "password"),
+            ("Confirm new password", "confirm"),
+        ):
+            ttk.Label(body, text=label, style="Muted.TLabel").pack(anchor="w")
+            ttk.Entry(
+                body,
+                textvariable=values[key],
+                show="•" if key in ("recovery_key", "password", "confirm") else "",
+            ).pack(fill="x", pady=(3, 8))
+        status = tk.StringVar(dialog)
+        ttk.Label(body, textvariable=status, style="Muted.TLabel").pack(anchor="w")
+
+        def recover() -> None:
+            if values["password"].get() != values["confirm"].get():
+                status.set("Passwords do not match.")
+                return
+            try:
+                replacement_key = database.recover_admin_access(
+                    self.database_root,
+                    values["username"].get(),
+                    values["recovery_key"].get(),
+                    values["password"].get(),
+                )
+            except (ValueError, OSError, database.DataIntegrityError) as error:
+                status.set(str(error))
+                return
+            if replacement_key is None:
+                status.set("The username or recovery key is incorrect.")
+                return
+            dialog.destroy()
+            self._show_recovery_key_once(replacement_key)
+            self.show_login(
+                "Administrator password reset. Store the newly rotated recovery key, then sign in."
+            )
+
+        ttk.Button(
+            body, text="Reset administrator password", style="Primary.TButton", command=recover
+        ).pack(anchor="e", pady=(12, 0))
+
+    def _sign_out(self) -> None:
+        self.current_user = None
+        if self.shell is not None:
+            self.shell.destroy()
+            self.shell = None
+            self.main_area = None
+            self.page_area = None
+            self.page_header = None
+        self.show_login()
+
+    def _show_account_manager(self) -> None:
+        if self.current_user is None or self.current_user.get("role") != "admin":
+            messagebox.showerror(
+                "Administrator required",
+                "Only a signed-in administrator may manage accounts.",
+                parent=self,
+            )
+            return
+        dialog = tk.Toplevel(self)
+        dialog.title("Manage local accounts")
+        dialog.transient(self)
+        dialog.geometry("900x460")
+        body = ttk.Frame(dialog, style="App.TFrame", padding=18)
+        body.pack(fill="both", expand=True)
+        table = ttk.Treeview(
+            body,
+            columns=("full_name", "username", "role", "active"),
+            show="headings",
+            height=12,
+        )
+        for field, heading, width in (
+            ("full_name", "Full name", 230),
+            ("username", "Username", 150),
+            ("role", "Role", 100),
+            ("active", "Active", 80),
+        ):
+            table.heading(field, text=heading)
+            table.column(field, width=width, stretch=True)
+        def refresh_accounts() -> None:
+            for item in table.get_children():
+                table.delete(item)
+            for account in database.list_accounts(self.database_root):
+                table.insert(
+                    "",
+                    "end",
+                    iid=account["user_id"],
+                    values=tuple(
+                        account[field]
+                        for field in ("full_name", "username", "role", "active")
+                    ),
+                )
+
+        refresh_accounts()
+        table.pack(fill="both", expand=True)
+        buttons = ttk.Frame(body, style="App.TFrame")
+        buttons.pack(fill="x", pady=(12, 0))
+
+        def reset_password() -> None:
+            selected = table.selection()
+            if not selected:
+                messagebox.showinfo("Select account", "Choose an account first.", parent=dialog)
+                return
+            self._account_password_reset(selected[0], parent=dialog)
+
+        ttk.Button(
+            buttons,
+            text="Add account",
+            style="Primary.TButton",
+            command=lambda: self._account_signup_dialog(dialog, refresh_accounts),
+        ).pack(side="left")
+        ttk.Button(
+            buttons,
+            text="Reset selected password",
+            style="Secondary.TButton",
+            command=reset_password,
+        ).pack(side="left", padx=(8, 0))
+        role_var = tk.StringVar(dialog, value="staff")
+        ttk.Combobox(
+            buttons,
+            textvariable=role_var,
+            values=("staff", "admin"),
+            state="readonly",
+            width=10,
+        ).pack(side="left", padx=(8, 4))
+        table.bind(
+            "<<TreeviewSelect>>",
+            lambda _event: role_var.set(
+                table.item(table.selection()[0], "values")[2]
+                if table.selection()
+                else "staff"
+            ),
+        )
+
+        def change_selected_role() -> None:
+            selected = table.selection()
+            if not selected:
+                messagebox.showinfo("Select account", "Choose an account first.", parent=dialog)
+                return
+            account_id = selected[0]
+            role = role_var.get()
+            if not messagebox.askyesno(
+                "Confirm account role",
+                f"Set the selected account's role to {role.title()}?",
+                parent=dialog,
+            ):
+                return
+            try:
+                database.set_account_role(
+                    self.database_root,
+                    account_id,
+                    role,
+                    actor_user_id=self.current_user["user_id"],
+                )
+            except (ValueError, OSError, database.DataIntegrityError) as error:
+                messagebox.showerror("Could not change role", str(error), parent=dialog)
+                return
+            refresh_accounts()
+            if account_id == self.current_user["user_id"]:
+                self.current_user["role"] = role
+                dialog.destroy()
+                self.show_home()
+
+        ttk.Button(
+            buttons,
+            text="Apply role",
+            style="Secondary.TButton",
+            command=change_selected_role,
+        ).pack(side="left")
+
+        def rotate_my_recovery_key() -> None:
+            try:
+                key = database.rotate_account_recovery_key(
+                    self.database_root,
+                    self.current_user["user_id"],
+                    actor_user_id=self.current_user["user_id"],
+                )
+            except (ValueError, OSError, database.DataIntegrityError) as error:
+                messagebox.showerror("Could not rotate recovery key", str(error), parent=dialog)
+                return
+            self._show_recovery_key_once(key)
+
+        ttk.Button(
+            buttons,
+            text="Rotate my recovery key",
+            style="Secondary.TButton",
+            command=rotate_my_recovery_key,
+        ).pack(side="left", padx=(8, 0))
+        ttk.Button(
+            buttons, text="Close", style="Secondary.TButton", command=dialog.destroy
+        ).pack(side="right")
+
+    def _account_signup_dialog(
+        self, parent: tk.Toplevel, on_created: Callable[[], None]
+    ) -> None:
+        dialog = tk.Toplevel(parent)
+        dialog.title("Create local account")
+        dialog.transient(parent)
+        dialog.grab_set()
+        dialog.configure(background=COLORS["background"])
+        body = ttk.Frame(dialog, style="App.TFrame", padding=24)
+        body.pack(fill="both", expand=True)
+        ttk.Label(body, text="Create an account", style="PageTitle.TLabel").pack(
+            anchor="w", pady=(0, 12)
+        )
+        self._account_form(
+            body,
+            initial_admin=False,
+            actor_user_id=self.current_user["user_id"],
+            on_created=on_created,
+        )
+
+    def _account_password_reset(self, user_id: str, *, parent: tk.Toplevel) -> None:
+        dialog = tk.Toplevel(parent)
+        dialog.title("Reset local account password")
+        dialog.transient(parent)
+        dialog.grab_set()
+        dialog.configure(background=COLORS["background"])
+        body = ttk.Frame(dialog, style="App.TFrame", padding=24)
+        body.pack(fill="both", expand=True)
+        password_var = tk.StringVar(dialog)
+        confirm_var = tk.StringVar(dialog)
+        status = tk.StringVar(dialog)
+        for label, variable in (
+            ("Temporary password (minimum 12 characters)", password_var),
+            ("Confirm temporary password", confirm_var),
+        ):
+            ttk.Label(body, text=label, style="Muted.TLabel").pack(anchor="w")
+            ttk.Entry(body, textvariable=variable, show="•").pack(
+                fill="x", pady=(3, 10)
+            )
+        ttk.Label(body, textvariable=status, style="Muted.TLabel").pack(anchor="w")
+
+        def save() -> None:
+            if password_var.get() != confirm_var.get():
+                status.set("Passwords do not match.")
+                return
+            try:
+                database.reset_account_password(
+                    self.database_root,
+                    user_id,
+                    password_var.get(),
+                    actor_user_id=self.current_user["user_id"],
+                )
+            except (ValueError, OSError, database.DataIntegrityError) as error:
+                status.set(str(error))
+                return
+            dialog.destroy()
+            messagebox.showinfo(
+                "Temporary password set",
+                "The user must choose a new password at their next sign-in before records can be opened.",
+                parent=parent,
+            )
+
+        ttk.Button(body, text="Set temporary password", style="Primary.TButton", command=save).pack(
+            anchor="e", pady=(12, 0)
+        )
 
     def _build_shell(self) -> None:
         self.shell = ttk.Frame(self, style="App.TFrame")
@@ -676,9 +1288,24 @@ class ViolationApp(tk.Tk):
         ttk.Label(header, text=description, style="Muted.TLabel", wraplength=650).grid(
             row=1, column=0, sticky="w", pady=(4, 0)
         )
-        ttk.Label(header, text="LOCAL DATABASE", style="Pill.TLabel").grid(
-            row=0, column=1, rowspan=2, sticky="e", padx=(16, 0)
-        )
+        identity = ttk.Frame(header, style="App.TFrame")
+        identity.grid(row=0, column=1, rowspan=2, sticky="e", padx=(16, 0))
+        ttk.Label(
+            identity,
+            text=(
+                f'{self.current_user["full_name"]} · '
+                f'{self.current_user["role"].title()}'
+                if self.current_user
+                else "Signed out"
+            ),
+            style="Muted.TLabel",
+        ).pack(side="left", padx=(0, 10))
+        ttk.Button(
+            identity,
+            text="Sign out",
+            style="Secondary.TButton",
+            command=self._sign_out,
+        ).pack(side="left")
 
     def show_home(self) -> None:
         self._prepare_page("home", "Home", "Your student records workspace")
@@ -799,13 +1426,13 @@ class ViolationApp(tk.Tk):
         tools.columnconfigure(1, weight=1)
         ttk.Label(
             tools,
-            text="Tap/type student ID or card ID, then press Enter",
+            text="Select a student by name",
             style="Muted.TLabel",
         ).grid(
             row=0, column=0, sticky="w", padx=(0, 8)
         )
         students_by_label = {
-            f'{student["student_id"]} | {student["full_name"]}': student["student_key"]
+            f'{student["full_name"]} · {student["student_id"]}': student["student_key"]
             for student in students
         }
         selected_label = tk.StringVar(
@@ -828,31 +1455,26 @@ class ViolationApp(tk.Tk):
         lookup.grid(row=0, column=1, sticky="ew", padx=(0, 8))
 
         def find_violation_student(_event: object = None) -> None:
-            scanned = selected_label.get().strip()
-            try:
-                match = database.lookup_student_scan(self.database_root, scanned)
-            except database.DataIntegrityError as error:
-                messagebox.showerror("Duplicate card assignment", str(error), parent=self)
+            query = selected_label.get().strip()
+            if query in students_by_label:
+                self._open_selected_student(students_by_label, selected_label)
                 return
-            if match is None:
-                if messagebox.askyesno(
-                    "Student not found",
-                    "No student matches this value. Add a student profile first? "
-                    "The scanned value will be prefilled as the optional card ID; "
-                    "complete and save the profile before recording a violation.",
+            matches = database.list_students(self.database_root, query)
+            if len(matches) != 1:
+                messagebox.showinfo(
+                    "Choose a student",
+                    "Select a matching student name from the list.",
                     parent=self,
-                ):
-                    self._student_dialog(prefill_card_id=scanned)
+                )
                 return
-            selected_label.set(
-                f'{match["student_id"]} | {match["full_name"]}'
-                + (f' · card {match["rfid_id"]}' if match.get("rfid_id") else "")
-            )
-            students_by_label[selected_label.get()] = match["student_key"]
+            match = matches[0]
+            canonical_label = f'{match["full_name"]} · {match["student_id"]}'
+            selected_label.set(canonical_label)
+            self._open_selected_student(students_by_label, selected_label)
 
         ttk.Button(
             tools,
-            text="Find card / ID",
+            text="Find student",
             style="Secondary.TButton",
             command=find_violation_student,
         ).grid(row=0, column=2, padx=(0, 8))
@@ -870,10 +1492,7 @@ class ViolationApp(tk.Tk):
                 selected_student_key=students_by_label.get(selected_label.get())
             ),
         ).grid(row=0, column=4)
-        lookup.bind(
-            "<Return>",
-            find_violation_student,
-        )
+        lookup.bind("<Return>", find_violation_student)
 
         if student_key:
             student = database.get_student_by_key(self.database_root, student_key)
@@ -1011,13 +1630,14 @@ class ViolationApp(tk.Tk):
         search_var = tk.StringVar(self, value=query)
         ttk.Label(
             search_area,
-            text="Find by ID, name, program, or card ID",
+            text="Search by student name",
             style="Muted.TLabel",
         ).grid(
             row=0, column=0, sticky="w", padx=(0, 8)
         )
         search = ttk.Entry(search_area, textvariable=search_var)
         search.grid(row=0, column=1, sticky="ew", padx=(0, 8))
+        search.bind("<Return>", lambda _event: self.show_students(search_var.get()))
         ttk.Button(
             search_area,
             text="Search",
@@ -1031,45 +1651,6 @@ class ViolationApp(tk.Tk):
             command=lambda: self._student_dialog(),
         ).grid(row=0, column=3)
 
-        reader_entry_var = tk.StringVar(self)
-
-        def find_reader_id(_event: object = None) -> None:
-            entered_id = reader_entry_var.get().strip()
-            try:
-                match = database.lookup_student_scan(self.database_root, entered_id)
-            except database.DataIntegrityError as error:
-                messagebox.showerror("Duplicate card assignment", str(error), parent=self)
-                return
-            if match is None:
-                if messagebox.askyesno(
-                    "Student not found",
-                    "No student matches this value. Add a student profile first? "
-                    "The scanned value will be prefilled as the optional card ID. "
-                    "Complete and save the profile before using violation entry.",
-                    parent=self,
-                ):
-                    self._student_dialog(prefill_card_id=entered_id)
-                return
-            self.show_student_profile(match["student_key"])
-
-        reader_bar = ttk.Frame(search_area, style="App.TFrame")
-        reader_bar.grid(row=1, column=0, columnspan=4, sticky="ew", pady=(8, 0))
-        reader_bar.columnconfigure(1, weight=1)
-        ttk.Label(
-            reader_bar,
-            text="Keyboard-emulating reader: tap card or type card/student ID",
-            style="Muted.TLabel",
-        ).grid(row=0, column=0, sticky="w", padx=(0, 8))
-        reader_entry = ttk.Entry(reader_bar, textvariable=reader_entry_var)
-        reader_entry.grid(row=0, column=1, sticky="ew", padx=(0, 8))
-        ttk.Button(
-            reader_bar,
-            text="Find exact ID",
-            style="Secondary.TButton",
-            command=find_reader_id,
-        ).grid(row=0, column=2)
-        reader_entry.bind("<Return>", find_reader_id)
-
         lookup = ttk.Frame(self.page_area, style="Card.TFrame", padding=12)
         lookup.grid(row=1, column=0, sticky="nsew")
         lookup.columnconfigure(0, weight=1)
@@ -1079,21 +1660,21 @@ class ViolationApp(tk.Tk):
         )
         ttk.Label(
             lookup,
-            text="Manual search and student-number lookup remain available.",
+            text="Search by student name, then select a result to open the profile.",
             style="CardMuted.TLabel",
             wraplength=800,
         ).grid(row=0, column=1, sticky="e")
 
         students = database.list_students(self.database_root, search_var.get())
-        columns = ("student_id", "rfid_id", "full_name", "college", "program", "year_level")
+        columns = ("full_name", "college", "program", "section", "year_level", "contact_number")
         table = ttk.Treeview(lookup, columns=columns, show="headings", height=13)
         for column, heading, width in (
-            ("student_id", "Student ID", 140),
-            ("rfid_id", "RFID / card ID", 160),
-            ("full_name", "Full name", 230),
+            ("full_name", "Student name", 230),
             ("college", "College", 180),
-            ("program", "Program", 220),
-            ("year_level", "Year level", 110),
+            ("program", "Course / program", 220),
+            ("section", "Section", 100),
+            ("year_level", "Year level", 100),
+            ("contact_number", "Contact number", 150),
         ):
             table.heading(column, text=heading)
             table.column(column, width=width, minwidth=90, stretch=True)
@@ -1120,7 +1701,7 @@ class ViolationApp(tk.Tk):
         buttons.grid(row=2, column=0, sticky="ew", pady=(10, 0))
         ttk.Button(
             buttons,
-            text="Open profile and history",
+            text="Open student information",
             style="Primary.TButton",
             command=lambda: (
                 self.show_student_profile(student["student_key"])
@@ -1148,8 +1729,14 @@ class ViolationApp(tk.Tk):
                 else None
             ),
         ).pack(side="left")
+        def open_student_row(event: tk.Event) -> None:
+            row_id = table.identify_row(event.y)
+            if row_id:
+                self.show_student_profile(row_id)
+
+        table.bind("<ButtonRelease-1>", open_student_row)
         table.bind(
-            "<Double-1>",
+            "<Return>",
             lambda _event: (
                 self.show_student_profile(student["student_key"])
                 if (student := selected_student()) is not None
@@ -1157,12 +1744,7 @@ class ViolationApp(tk.Tk):
             ),
         )
 
-    def _student_dialog(
-        self,
-        student: dict[str, str] | None = None,
-        *,
-        prefill_card_id: str = "",
-    ) -> None:
+    def _student_dialog(self, student: dict[str, str] | None = None) -> None:
         editing = student is not None
         dialog = tk.Toplevel(self)
         dialog.title("Edit student" if editing else "Add student")
@@ -1181,8 +1763,6 @@ class ViolationApp(tk.Tk):
             field: tk.StringVar(dialog, value=(student or {}).get(field, ""))
             for field in database.STUDENT_FIELDS
         }
-        if not editing and prefill_card_id:
-            variables["rfid_id"].set(prefill_card_id)
         course_records = database.list_courses(root=self.database_root, include_archived=False)
         if editing and student.get("course_key"):
             archived_course = database.get_course(self.database_root, student["course_key"])
@@ -1202,6 +1782,28 @@ class ViolationApp(tk.Tk):
             ),
         )
         course_picker: ttk.Combobox | None = None
+        year_level_picker: ttk.Combobox | None = None
+
+        def update_student_year_levels(_event: object = None) -> None:
+            if year_level_picker is None:
+                return
+            selected_key = course_labels.get(course_var.get(), "")
+            selected_course = (
+                database.get_course(self.database_root, selected_key)
+                if selected_key
+                else None
+            )
+            levels = database.get_course_year_levels(selected_course)
+            year_level_picker.configure(
+                values=tuple(levels),
+                state=(
+                    "readonly"
+                    if levels and (not editing or variables["year_level"].get() in levels)
+                    else "normal"
+                ),
+            )
+            if not editing and variables["year_level"].get() not in levels:
+                variables["year_level"].set("")
 
         def add_course_to_student() -> None:
             course_key = self._course_dialog()
@@ -1217,6 +1819,7 @@ class ViolationApp(tk.Tk):
                 (label for label, key in course_labels.items() if key == course_key),
                 "",
             ))
+            update_student_year_levels()
 
         labels = (
             ("Student ID *", "student_id"),
@@ -1228,7 +1831,7 @@ class ViolationApp(tk.Tk):
             ("Course", "course_key"),
             ("Section", "section"),
             ("Year level", "year_level"),
-            ("RFID / card ID (optional)", "rfid_id"),
+            ("Contact number", "contact_number"),
             ("Notes", "notes"),
         )
         for label, field in labels:
@@ -1247,18 +1850,19 @@ class ViolationApp(tk.Tk):
                     style="Secondary.TButton",
                     command=add_course_to_student,
                 ).pack(anchor="w", pady=(3, 0))
+                course_picker.bind("<<ComboboxSelected>>", update_student_year_levels)
+                continue
+            if field == "year_level":
+                year_level_picker = ttk.Combobox(
+                    body,
+                    textvariable=variables[field],
+                    state="normal",
+                )
+                year_level_picker.pack(fill="x")
+                update_student_year_levels()
                 continue
             entry = ttk.Entry(body, textvariable=variables[field])
             entry.pack(fill="x")
-            if field == "rfid_id":
-                ttk.Label(
-                    body,
-                    text="Tap/type the card ID here, then review the form and explicitly save.",
-                    style="Muted.TLabel",
-                    wraplength=520,
-                ).pack(anchor="w", pady=(3, 0))
-                if not editing:
-                    entry.focus_set()
 
         def save() -> None:
             record = {field: variable.get() for field, variable in variables.items()}
@@ -1274,10 +1878,6 @@ class ViolationApp(tk.Tk):
             dialog.destroy()
             if editing:
                 self.show_student_profile(student["student_key"])
-            elif prefill_card_id:
-                created = database.get_student(self.database_root, record["student_id"].strip())
-                if created is not None:
-                    self.show_student_profile(created["student_key"])
             else:
                 self.show_students()
 
@@ -1304,72 +1904,93 @@ class ViolationApp(tk.Tk):
             return
         self.show_students()
 
-    def show_student_profile(self, student_key: str) -> None:
+    def show_student_profile(
+        self, student_key: str, *, show_violations: bool = False
+    ) -> None:
         student = database.get_student_by_key(self.database_root, student_key)
         if student is None:
-            messagebox.showerror("Student not found", "This student record no longer exists.", parent=self)
+            messagebox.showerror(
+                "Student not found",
+                "This student record no longer exists.",
+                parent=self,
+            )
             self.show_students()
             return
         self._prepare_page(
             "students",
-            "Student Profile",
-            "Profile and recorded history. Counts are descriptive only.",
+            "Student Information",
+            "Student information is shown first. Open violation history only when needed.",
         )
         if self.page_area is None:
             return
-        self.page_area.columnconfigure(0, weight=1)
-        self.page_area.rowconfigure(1, weight=1)
-        self.page_area.rowconfigure(2, weight=1)
+        self.page_area.columnconfigure(0, weight=0, minsize=320)
+        self.page_area.columnconfigure(1, weight=1)
+        self.page_area.rowconfigure(0, weight=1 if show_violations else 0)
+        self.page_area.rowconfigure(1, weight=1 if show_violations else 0)
 
-        profile = ttk.Frame(self.page_area, style="Card.TFrame", padding=18)
-        profile.grid(row=0, column=0, sticky="ew", pady=(0, 12))
+        profile = ttk.Frame(self.page_area, style="Card.TFrame", padding=16)
+        profile.grid(
+            row=0,
+            column=0,
+            columnspan=1 if show_violations else 2,
+            sticky="nsew",
+            padx=(0, 10) if show_violations else 0,
+            pady=(0, 10) if show_violations else 0,
+        )
         profile.columnconfigure(1, weight=1)
         ttk.Label(profile, text=student["full_name"], style="CardTitle.TLabel").grid(
-            row=0, column=0, columnspan=2, sticky="w"
+            row=0, column=0, columnspan=2, sticky="w", pady=(0, 8)
+        )
+        course = (
+            database.get_course(self.database_root, student["course_key"])
+            if student.get("course_key")
+            else None
         )
         details = (
-            ("Student ID", "student_id"),
-            ("First name", "first_name"),
-            ("Surname", "surname"),
-            ("College", "college"),
-            ("Program / course", "program"),
-            (
-                "Course",
-                database.get_course(self.database_root, student["course_key"])["course_name"]
-                if student.get("course_key")
-                and database.get_course(self.database_root, student["course_key"])
-                else "",
-            ),
-            ("Section", "section"),
-            ("Year level", "year_level"),
-            ("Notes", "notes"),
+            ("Student ID", student.get("student_id", "")),
+            ("First name", student.get("first_name", "")),
+            ("Surname", student.get("surname", "")),
+            ("College", student.get("college", "")),
+            ("Program / course", student.get("program", "")),
+            ("Course", course["course_name"] if course else ""),
+            ("Section", student.get("section", "")),
+            ("Year level", student.get("year_level", "")),
+            ("Contact number", student.get("contact_number", "")),
+            ("Notes", student.get("notes", "")),
         )
-        for row, (label, field) in enumerate(details, start=1):
+        for row, (label, value) in enumerate(details, start=1):
             ttk.Label(profile, text=label, style="CardMuted.TLabel").grid(
-                row=row, column=0, sticky="nw", padx=(0, 16), pady=2
+                row=row, column=0, sticky="nw", padx=(0, 12), pady=3
             )
             ttk.Label(
                 profile,
-                text=(
-                    field if label == "Course"
-                    else student.get(field, "")
-                ) or "Not specified",
+                text=value or "Not specified",
                 style="CardBody.TLabel",
-                wraplength=650,
-            ).grid(row=row, column=1, sticky="nw", pady=2)
+                wraplength=260,
+            ).grid(row=row, column=1, sticky="nw", pady=3)
+        actions = ttk.Frame(profile, style="Card.TFrame")
+        actions.grid(row=len(details) + 1, column=0, columnspan=2, sticky="ew", pady=(14, 0))
         ttk.Button(
-            profile,
+            actions,
             text="Edit student",
             style="Secondary.TButton",
             command=lambda: self._student_dialog(student),
-        ).grid(row=1, column=2, rowspan=2, padx=(16, 0), sticky="ne")
+        ).pack(side="left", padx=(0, 8))
+        ttk.Button(
+            actions,
+            text="Show Violations" if not show_violations else "Hide Violations",
+            style="Primary.TButton",
+            command=lambda: self.show_student_profile(
+                student_key, show_violations=not show_violations
+            ),
+        ).pack(side="left")
+
+        if not show_violations:
+            return
 
         violations = database.list_violations(self.database_root, student_key)
-        events = database.list_clearance_history(self.database_root, student_key)
-        reviews = database.list_clearance_reviews(self.database_root, student_key)
-        counts = database.profile_counts(self.database_root, student_key)
-        history = ttk.Frame(self.page_area, style="Card.TFrame", padding=14)
-        history.grid(row=1, column=0, sticky="nsew", pady=(0, 12))
+        history = ttk.Frame(self.page_area, style="Card.TFrame", padding=12)
+        history.grid(row=0, column=1, sticky="nsew", pady=(0, 10))
         history.columnconfigure(0, weight=1)
         history.rowconfigure(1, weight=1)
         heading = ttk.Frame(history, style="Card.TFrame")
@@ -1380,13 +2001,35 @@ class ViolationApp(tk.Tk):
         )
         ttk.Label(
             heading,
-            text=f"{len(violations)} entries · informational only",
+            text=f"{len(violations)} records · newest first",
             style="CardMuted.TLabel",
         ).grid(row=0, column=1, sticky="e")
-        self._populate_violation_tree(history, violations, student_key)
+        if violations:
+            table = self._populate_profile_violation_tree(history, violations)
+            ttk.Button(
+                history,
+                text="View selected details",
+                style="Secondary.TButton",
+                command=lambda: self._show_profile_violation_details(table),
+            ).grid(row=2, column=0, sticky="e", pady=(8, 0))
+        else:
+            ttk.Label(
+                history,
+                text="Clean History",
+                style="CardBody.TLabel",
+            ).grid(row=1, column=0, sticky="nw", pady=16)
+            ttk.Button(
+                history,
+                text="Add violation",
+                style="Primary.TButton",
+                command=lambda: self._violation_dialog(selected_student_key=student_key),
+            ).grid(row=2, column=0, sticky="e", pady=(8, 0))
 
-        clearance = ttk.Frame(self.page_area, style="Card.TFrame", padding=14)
-        clearance.grid(row=2, column=0, sticky="nsew")
+        events = database.list_clearance_history(self.database_root, student_key)
+        reviews = database.list_clearance_reviews(self.database_root, student_key)
+        counts = database.profile_counts(self.database_root, student_key)
+        clearance = ttk.Frame(self.page_area, style="Card.TFrame", padding=12)
+        clearance.grid(row=1, column=0, columnspan=2, sticky="nsew")
         clearance.columnconfigure(0, weight=1)
         clearance.rowconfigure(1, weight=1)
         ttk.Label(
@@ -1416,7 +2059,12 @@ class ViolationApp(tk.Tk):
             style="Secondary.TButton",
             command=lambda: self._clearance_review_dialog(student_key),
         ).pack(side="left", padx=(8, 0))
-
+        ttk.Button(
+            event_buttons,
+            text="Add violation",
+            style="Primary.TButton",
+            command=lambda: self._violation_dialog(selected_student_key=student_key),
+        ).pack(side="right")
         count_summary = " · ".join(
             f"{group.replace('_', ' ').title()}: "
             + (", ".join(f"{key} {count}" for key, count in sorted(values.items())) or "0")
@@ -1424,16 +2072,108 @@ class ViolationApp(tk.Tk):
         )
         ttk.Label(
             clearance,
-            text=f"Recorded counts (not used for decisions): {count_summary}",
+            text=f"Recorded counts (informational only): {count_summary}",
             style="CardMuted.TLabel",
             wraplength=840,
         ).grid(row=3, column=0, sticky="w", pady=(8, 0))
-        ttk.Button(
-            event_buttons,
-            text="Add violation",
-            style="Primary.TButton",
-            command=lambda: self._violation_dialog(selected_student_key=student_key),
-        ).pack(side="right")
+
+    def _populate_profile_violation_tree(
+        self, parent: ttk.Frame, records: list[dict[str, str]]
+    ) -> ttk.Treeview:
+        columns = ("year_level", "semester", "violation_code", "violation_class", "date")
+        table = ttk.Treeview(parent, columns=columns, show="headings", height=12)
+        for field, heading, width in (
+            ("year_level", "Year Level", 90),
+            ("semester", "Semester", 120),
+            ("violation_code", "Offense Number", 125),
+            ("violation_class", "Violation Class Level", 160),
+            ("date", "Date", 110),
+        ):
+            table.heading(field, text=heading)
+            table.column(field, width=width, minwidth=75, stretch=True)
+        for record in records:
+            table.insert(
+                "",
+                "end",
+                iid=record["record_id"],
+                values=tuple(record.get(field, "") for field in columns),
+            )
+        table.grid(row=1, column=0, sticky="nsew")
+        scrollbar = ttk.Scrollbar(parent, orient="vertical", command=table.yview)
+        scrollbar.grid(row=1, column=1, sticky="ns")
+        table.configure(yscrollcommand=scrollbar.set)
+        def open_violation_row(event: tk.Event) -> None:
+            record_id = table.identify_row(event.y)
+            if record_id:
+                self._show_profile_violation_record(record_id)
+
+        table.bind("<ButtonRelease-1>", open_violation_row)
+        table.bind("<Return>", lambda _event: self._show_profile_violation_details(table))
+        return table
+
+    def _show_profile_violation_details(self, table: ttk.Treeview) -> None:
+        selection = table.selection()
+        if not selection:
+            messagebox.showinfo("Select a record", "Choose a violation row first.", parent=self)
+            return
+        self._show_profile_violation_record(selection[0])
+
+    def _show_profile_violation_record(self, record_id: str) -> None:
+        record = next(
+            (
+                item for item in database.list_violations(self.database_root)
+                if item["record_id"] == record_id
+            ),
+            None,
+        )
+        if record is None:
+            messagebox.showerror("Record not found", "This violation no longer exists.", parent=self)
+            return
+        dialog = tk.Toplevel(self)
+        dialog.title("Violation details")
+        dialog.transient(self)
+        dialog.geometry("660x680")
+        body = ttk.Frame(dialog, style="App.TFrame", padding=22)
+        body.pack(fill="both", expand=True)
+        ttk.Label(body, text="Violation details", style="PageTitle.TLabel").pack(
+            anchor="w", pady=(0, 12)
+        )
+        details = (
+            ("Year level", "year_level"),
+            ("Semester", "semester"),
+            ("School year", "school_year"),
+            ("Offense number", "violation_code"),
+            ("Violation class level", "violation_class"),
+            ("Violation type", "violation_type"),
+            ("Date", "date"),
+            ("Course", "course"),
+            ("Section", "section"),
+            ("Additional information / comments", "additional_information"),
+            ("Penalty / course of action", "course_of_action"),
+            ("Subject teacher who noted it", "subject_teacher"),
+            ("System user who entered it", "noted_by"),
+            ("Punishment implementation status", "punishment_status"),
+            ("Assigned date", "punishment_assigned_date"),
+            ("Expected completion date", "punishment_expected_completion_date"),
+            ("Completion reported date", "punishment_completion_reported_date"),
+            ("Staff notes", "notes"),
+        )
+        for label, field in details:
+            line = ttk.Frame(body, style="App.TFrame")
+            line.pack(fill="x", pady=3)
+            ttk.Label(line, text=label, style="Muted.TLabel", width=31).pack(
+                side="left", anchor="nw"
+            )
+            ttk.Label(
+                line,
+                text=record.get(field, "") or "Not specified",
+                style="TLabel",
+                wraplength=360,
+                justify="left",
+            ).pack(side="left", fill="x", expand=True, anchor="nw")
+        ttk.Button(body, text="Close", style="Secondary.TButton", command=dialog.destroy).pack(
+            anchor="e", pady=(16, 0)
+        )
 
     def _populate_clearance_review_tree(
         self, parent: ttk.Frame, records: list[dict[str, str]]
@@ -1768,6 +2508,9 @@ class ViolationApp(tk.Tk):
             "course_of_action": tk.StringVar(
                 dialog, value=(existing or {}).get("course_of_action", "")
             ),
+            "subject_teacher": tk.StringVar(
+                dialog, value=(existing or {}).get("subject_teacher", "")
+            ),
             "student_surname": tk.StringVar(
                 dialog,
                 value=(existing or {}).get(
@@ -1814,6 +2557,29 @@ class ViolationApp(tk.Tk):
             ),
         }
         student_confirmation = tk.StringVar(dialog)
+        year_level_picker: ttk.Combobox | None = None
+
+        def refresh_violation_year_levels(_event: object = None) -> None:
+            if year_level_picker is None:
+                return
+            selected_course_key = course_labels.get(course_var.get(), "")
+            selected_course = (
+                database.get_course(self.database_root, selected_course_key)
+                if selected_course_key
+                else None
+            )
+            levels = database.get_course_year_levels(selected_course)
+            current_value = values["year_level"].get()
+            year_level_picker.configure(
+                values=tuple(levels),
+                state=(
+                    "readonly"
+                    if levels and (not existing or current_value in levels)
+                    else "normal"
+                ),
+            )
+            if not existing and current_value not in levels:
+                values["year_level"].set("")
         ttk.Label(
             body,
             textvariable=student_confirmation,
@@ -1849,6 +2615,7 @@ class ViolationApp(tk.Tk):
                 values["year_level"].set(selected.get("year_level", ""))
                 if selected.get("course_key"):
                     course_var.set(course_label_for_key(selected["course_key"]))
+                refresh_violation_year_levels()
 
         student_picker.bind("<<ComboboxSelected>>", confirm_selected_student)
 
@@ -1905,7 +2672,7 @@ class ViolationApp(tk.Tk):
                 return
             self._calendar_year_dialog(course_key)
             dialog.grab_set()
-            update_calendar_suggestion()
+            refresh_calendar_choices()
 
         ttk.Button(
             body,
@@ -1930,13 +2697,18 @@ class ViolationApp(tk.Tk):
             course_picker.configure(values=tuple(course_labels))
             if select_key:
                 course_var.set(course_label_for_key(select_key))
-                update_calendar_suggestion()
+                refresh_calendar_choices()
+                refresh_violation_year_levels()
 
         calendar_labels: dict[str, dict[str, str]] = {}
         calendar_var = tk.StringVar(dialog)
         missing_calendar_var = tk.BooleanVar(dialog, value=(existing or {}).get("calendar_missing") == "1")
         calendar_hint = tk.StringVar(dialog)
-        ttk.Label(body, text="School year / semester", style="Muted.TLabel").pack(anchor="w")
+        ttk.Label(
+            body,
+            text="School year / semester * (select manually)",
+            style="Muted.TLabel",
+        ).pack(anchor="w")
         calendar_picker = ttk.Combobox(
             body,
             textvariable=calendar_var,
@@ -1951,19 +2723,23 @@ class ViolationApp(tk.Tk):
         ).pack(anchor="w", pady=(0, 5))
         ttk.Checkbutton(
             body,
-            text="No configured date range matches; save this incident with the calendar marked missing",
+            text="No configured academic period; save this incident with the calendar marked missing",
             variable=missing_calendar_var,
         ).pack(anchor="w", pady=(0, 8))
 
-        def update_calendar_suggestion(*_args: object) -> None:
+        def refresh_calendar_choices(*_args: object) -> None:
             course_key = course_labels.get(course_var.get(), "")
             if not course_key:
                 calendar_var.set("")
                 calendar_picker.configure(values=(), state="disabled")
                 missing_calendar_var.set(False)
-                calendar_hint.set("Select a course to check its configured calendar.")
+                calendar_hint.set("Select a course to view its configured academic years and semesters.")
                 return
             periods = database.list_course_periods(self.database_root, course_key)
+            previously_selected = (
+                (existing or {}).get("calendar_period_key")
+                or calendar_labels.get(calendar_var.get(), {}).get("period_key", "")
+            )
             calendar_labels.clear()
             for period in periods:
                 label = (
@@ -1973,48 +2749,26 @@ class ViolationApp(tk.Tk):
                 if label in calendar_labels:
                     label += f' · {period["period_key"][:8]}'
                 calendar_labels[label] = period
-            calendar_picker.configure(values=tuple(calendar_labels))
-            incident_date = values["date"].get().strip()
-            try:
-                suggestion = database.find_calendar_period(
-                    self.database_root,
-                    course_key,
-                    incident_date,
-                )
-            except ValueError:
-                calendar_var.set("")
-                calendar_picker.configure(values=(), state="disabled")
-                missing_calendar_var.set(False)
-                calendar_hint.set("Enter a valid incident date in YYYY-MM-DD format.")
-                return
-            except database.DataIntegrityError as error:
-                calendar_var.set("")
-                calendar_picker.configure(values=(), state="disabled")
-                missing_calendar_var.set(False)
-                calendar_hint.set(str(error))
-                return
-            if suggestion:
+            if periods:
                 calendar_picker.configure(values=tuple(calendar_labels), state="readonly")
                 label = next(
-                    (
-                        label for label, period in calendar_labels.items()
-                        if period["period_key"] == suggestion["period_key"]
-                    ),
+                    (label for label, period in calendar_labels.items()
+                     if period["period_key"] == previously_selected),
                     "",
                 )
                 calendar_var.set(label)
-                missing_calendar_var.set(False)
+                missing_calendar_var.set(False if label else missing_calendar_var.get())
                 calendar_hint.set(
-                    "Suggested from the selected course and incident date. "
-                    "You may manually choose another configured period."
+                    "Choose the academic year and semester for the incident. "
+                    "Date ranges are shown for reference only; no term is inferred from the date."
                 )
             else:
                 calendar_var.set("")
                 calendar_picker.configure(values=(), state="disabled")
-                missing_calendar_var.set(False)
+                missing_calendar_var.set(missing_calendar_var.get())
                 calendar_hint.set(
-                    "No configured semester date range matches. Configure this course's calendar, "
-                    "or explicitly mark the incident as missing a calendar."
+                    "This course has no configured academic-year periods. Configure its calendar, "
+                    "or explicitly mark this incident as missing a calendar."
                 )
 
         def manual_calendar_choice(_event: object = None) -> None:
@@ -2023,9 +2777,9 @@ class ViolationApp(tk.Tk):
                 calendar_hint.set("Calendar period selected manually; confirm the school year and semester.")
 
         calendar_picker.bind("<<ComboboxSelected>>", manual_calendar_choice)
-        course_picker.bind("<<ComboboxSelected>>", update_calendar_suggestion)
-        values["date"].trace_add("write", update_calendar_suggestion)
-        update_calendar_suggestion()
+        course_picker.bind("<<ComboboxSelected>>", refresh_calendar_choices)
+        course_picker.bind("<<ComboboxSelected>>", refresh_violation_year_levels, add="+")
+        refresh_calendar_choices()
         if existing and existing.get("calendar_period_key") and calendar_var.get():
             existing_label = next(
                 (
@@ -2095,8 +2849,18 @@ class ViolationApp(tk.Tk):
             ("Additional information / comments", "additional_information"),
             ("Staff notes", "notes"),
             ("Course of action / punishment", "course_of_action"),
+            ("Subject teacher who noted it", "subject_teacher"),
         ):
             ttk.Label(body, text=label, style="Muted.TLabel").pack(anchor="w", pady=(5, 2))
+            if field == "year_level":
+                year_level_picker = ttk.Combobox(
+                    body,
+                    textvariable=values[field],
+                    state="normal",
+                )
+                year_level_picker.pack(fill="x")
+                refresh_violation_year_levels()
+                continue
             ttk.Entry(body, textvariable=values[field]).pack(fill="x")
 
         def save() -> None:
@@ -2111,6 +2875,10 @@ class ViolationApp(tk.Tk):
                 database.get_course(self.database_root, record["course_key"])["course_name"]
                 if record["course_key"] else ""
             )
+            if not existing:
+                record["noted_by"] = (
+                    self.current_user["full_name"] if self.current_user else ""
+                )
             if not selected_period:
                 if not missing_calendar_var.get():
                     messagebox.showerror(
@@ -2148,7 +2916,9 @@ class ViolationApp(tk.Tk):
                 messagebox.showerror("Could not save entry", str(error), parent=dialog)
                 return
             dialog.destroy()
-            self._show_violations(student_key=record["student_key"])
+            self.show_student_profile(
+                record["student_key"], show_violations=True
+            )
 
         buttons = ttk.Frame(body, style="App.TFrame")
         buttons.pack(fill="x", pady=(16, 0))
@@ -2331,12 +3101,13 @@ class ViolationApp(tk.Tk):
         courses = database.list_courses(self.database_root)
         table = ttk.Treeview(
             card,
-            columns=("course_name", "school_years", "status"),
+            columns=("course_name", "year_levels", "school_years", "status"),
             show="headings",
             height=12,
         )
         for column, heading, width in (
             ("course_name", "Course", 420),
+            ("year_levels", "Allowed year levels", 190),
             ("school_years", "Configured school years", 190),
             ("status", "Status", 120),
         ):
@@ -2349,6 +3120,7 @@ class ViolationApp(tk.Tk):
                 iid=course["course_key"],
                 values=(
                     course["course_name"],
+                    ", ".join(database.get_course_year_levels(course)) or "Not configured",
                     len(database.list_course_years(self.database_root, course["course_key"])),
                     "Archived" if course["archived"] == "1" else "Active",
                 ),
@@ -2410,7 +3182,7 @@ class ViolationApp(tk.Tk):
         dialog.transient(self)
         dialog.grab_set()
         dialog.configure(background=COLORS["background"])
-        dialog.geometry("520x250")
+        dialog.geometry("560x360")
         body = ttk.Frame(dialog, style="App.TFrame", padding=24)
         body.pack(fill="both", expand=True)
         ttk.Label(
@@ -2422,10 +3194,18 @@ class ViolationApp(tk.Tk):
         ttk.Label(body, text="Course name *", style="Muted.TLabel").pack(anchor="w")
         name_entry = ttk.Entry(body, textvariable=name_var)
         name_entry.pack(fill="x", pady=(3, 10))
+        existing_levels = database.get_course_year_levels(course)
+        levels_var = tk.StringVar(dialog, value=", ".join(existing_levels))
         ttk.Label(
             body,
-            text="Calendar setup is managed within this course. After creating a course, "
-            "you can go directly to its school-year calendar.",
+            text="Allowed year levels (comma separated)",
+            style="Muted.TLabel",
+        ).pack(anchor="w")
+        ttk.Entry(body, textvariable=levels_var).pack(fill="x", pady=(3, 10))
+        ttk.Label(
+            body,
+            text="Configure the course’s allowed year levels here; manage its school years, "
+            "semesters, and optional Summer period in its calendar.",
             style="Muted.TLabel",
             wraplength=460,
         ).pack(anchor="w")
@@ -2438,6 +3218,7 @@ class ViolationApp(tk.Tk):
                     self.database_root,
                     name_var.get(),
                     course_key=(course or {}).get("course_key", ""),
+                    year_levels=levels_var.get(),
                 )
             except (ValueError, OSError, database.DataIntegrityError) as error:
                 messagebox.showerror("Could not save course", str(error), parent=dialog)
@@ -2589,8 +3370,9 @@ class ViolationApp(tk.Tk):
         ).pack(anchor="w", pady=(0, 8))
         ttk.Label(
             body,
-            text="Enter the semester count and exact date ranges used by this course. "
-            "The app will not assign semesters outside these ranges.",
+            text="Configure the academic-year semester choices for this course. "
+            "Summer is an optional short-term semester; choose the allowed semester manually "
+            "when recording an incident. Date ranges are informational only.",
             style="Muted.TLabel",
             wraplength=700,
         ).pack(anchor="w", pady=(0, 12))
@@ -2641,9 +3423,17 @@ class ViolationApp(tk.Tk):
                 variables = tuple(tk.StringVar(dialog, value=value) for value in old_values)
                 period_rows.append((old_key, variables[0], variables[1], variables[2]))
                 for column, variable in enumerate(variables):
-                    ttk.Entry(period_area, textvariable=variable).grid(
-                        row=index + 1, column=column, sticky="ew", padx=4, pady=4
-                    )
+                    if column == 0:
+                        ttk.Combobox(
+                            period_area,
+                            textvariable=variable,
+                            values=("Semester 1", "Semester 2", "Semester 3", "Summer"),
+                            state="normal",
+                        ).grid(row=index + 1, column=column, sticky="ew", padx=4, pady=4)
+                    else:
+                        ttk.Entry(period_area, textvariable=variable).grid(
+                            row=index + 1, column=column, sticky="ew", padx=4, pady=4
+                        )
             for column in range(3):
                 period_area.columnconfigure(column, weight=1)
 
@@ -2873,7 +3663,9 @@ class ViolationApp(tk.Tk):
             card,
             text=(
                 f"Stored beside the application: {self.database_root}\n"
-                "Backups and copied attachments are kept in app-managed subfolders."
+                "Backups and copied attachments are kept in app-managed subfolders. "
+                "Local sign-in and file permissions restrict ordinary access; CSV contents "
+                "are not encrypted at rest."
             ),
             style="CardBody.TLabel",
             wraplength=800,
@@ -2956,6 +3748,13 @@ class ViolationApp(tk.Tk):
             style="Secondary.TButton",
             command=self._restore_backup,
         ).pack(anchor="w", pady=(0, 14))
+        if self.current_user and self.current_user.get("role") == "admin":
+            ttk.Button(
+                card,
+                text="Manage local accounts",
+                style="Secondary.TButton",
+                command=self._show_account_manager,
+            ).pack(anchor="w", pady=(0, 14))
         ttk.Label(
             card,
             text="Recent edit history",
